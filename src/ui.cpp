@@ -3,26 +3,27 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <numbers>
 #include <array>
 #include <vector>
 namespace sparkshot::ui {
 using Microsoft::WRL::ComPtr;
-void DrawIcon(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, Icon icon, D2D1_RECT_F bounds) {
+void DrawIcon(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, IconCache& cache, Icon icon, D2D1_RECT_F bounds) {
+    if (!target || !brush || icon == Icon::Count) return;
     const float sizeScale=std::min(bounds.right-bounds.left,bounds.bottom-bounds.top)/24;
     const float positionX=(bounds.left+bounds.right)/2-12*sizeScale,positionY=(bounds.top+bounds.bottom)/2-12*sizeScale;
-    // Неизменная геометрия иконок общая для кадров; размер задаёт только трансформация.
-    struct IconCache{ComPtr<ID2D1Factory> factory;ComPtr<ID2D1StrokeStyle> stroke;std::array<std::vector<ComPtr<ID2D1PathGeometry>>,static_cast<size_t>(Icon::Count)> paths;};
-    static thread_local IconCache cache;
+    // Неизменная геометрия иконок принадлежит владельцу контекста и освобождается до CoUninitialize.
     ComPtr<ID2D1Factory> factory;target->GetFactory(&factory);
-    if(cache.factory.Get()!=factory.Get()){cache={};cache.factory=factory;}
-    if(!cache.stroke)factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_LINE_JOIN_ROUND),nullptr,0,&cache.stroke);
-    const auto& stroke=cache.stroke;
+    if (!factory) return;
+    if(cache.factory_.Get()!=factory.Get()){cache.Reset();cache.factory_=factory;}
+    if(!cache.stroke_)factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_LINE_JOIN_ROUND),nullptr,0,&cache.stroke_);
+    const auto& stroke=cache.stroke_;
     D2D1_MATRIX_3X2_F previous;target->GetTransform(&previous);
     target->SetTransform(D2D1::Matrix3x2F::Scale(sizeScale,sizeScale)*D2D1::Matrix3x2F::Translation(positionX,positionY)*previous);
     constexpr float scale=1,x=0,y=0;size_t pathIndex=0;
     const auto point=[&](float px,float py){return D2D1::Point2F(x+px*scale,y+py*scale);};
     const auto path=[&](std::initializer_list<D2D1_POINT_2F> points,bool fill=false){
-        if(points.size()<2)return;auto& paths=cache.paths[static_cast<size_t>(icon)];const size_t index=pathIndex++;if(paths.size()<=index)paths.resize(index+1);auto& geometry=paths[index];
+        if(points.size()<2)return;auto& paths=cache.paths_[static_cast<size_t>(icon)];const size_t index=pathIndex++;if(paths.size()<=index)paths.resize(index+1);auto& geometry=paths[index];
         if(!geometry){ComPtr<ID2D1GeometrySink> sink;
         if(FAILED(factory->CreatePathGeometry(&geometry))||FAILED(geometry->Open(&sink))){geometry.Reset();return;}
         auto i=points.begin();sink->BeginFigure(point(i->x,i->y),fill?D2D1_FIGURE_BEGIN_FILLED:D2D1_FIGURE_BEGIN_HOLLOW);
@@ -57,7 +58,7 @@ void DrawIcon(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, Icon icon,
     case Icon::Exit:path({{11,3},{4,3},{4,21},{11,21}});line(11,12,22,12);path({{17,7},{22,12},{17,17}});break;
     case Icon::Add:line(5,12,19,12);line(12,5,12,19);break;
     case Icon::Trash:line(4,6,20,6);path({{6,6},{7,21},{17,21},{18,6}});path({{9,6},{9,3},{15,3},{15,6}});line(10,10,10,17);line(14,10,14,17);break;
-    case Icon::Settings:target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12,12),6,6),brush,1.8f);target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12,12),2,2),brush,1.8f);for(int i=0;i<8;++i){const float angle=i*3.14159265358979323846f/4;line(12+std::cos(angle)*7,12+std::sin(angle)*7,12+std::cos(angle)*10,12+std::sin(angle)*10);}break;
+    case Icon::Settings:target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12,12),6,6),brush,1.8f);target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(12,12),2,2),brush,1.8f);for(int i=0;i<8;++i){const float angle=i*std::numbers::pi_v<float>/4;line(12+std::cos(angle)*7,12+std::sin(angle)*7,12+std::cos(angle)*10,12+std::sin(angle)*10);}break;
     case Icon::Keyboard:rect(2,5,22,19,3);for(int row=0;row<2;++row)for(int col=0;col<5;++col)target->FillEllipse(D2D1::Ellipse(point(5+col*3.5f,8+row*3.5f),.8f,.8f),brush);line(7,16,17,16);break;
     case Icon::Startup:target->DrawEllipse(D2D1::Ellipse(point(12,12),9,9),brush,1.7f);path({{10,6},{17,12},{10,18}},true);break;
     case Icon::Info:target->DrawEllipse(D2D1::Ellipse(point(12,12),9,9),brush,1.7f);target->FillEllipse(D2D1::Ellipse(point(12,7),1,1),brush);line(12,11,12,17);break;
@@ -81,18 +82,24 @@ void RgbToHsv(unsigned rgb,float& hue,float& saturation,float& value){
     if(hue<0)hue+=360;
 }
 std::vector<std::uint32_t> ColorFieldPixels(int width,int height){
+    if(width<=0||height<=0)return {};
+    const float maxX=static_cast<float>(std::max(1,width-1)),maxY=static_cast<float>(std::max(1,height-1));
     std::vector<std::uint32_t> pixels(static_cast<size_t>(width)*height);
-    for(int y=0;y<height;++y)for(int x=0;x<width;++x)pixels[static_cast<size_t>(y)*width+x]=0xff000000|HsvToRgb(x*360.0f/(width-1),1-y/static_cast<float>(height-1),1);
+    for(int y=0;y<height;++y)for(int x=0;x<width;++x)pixels[static_cast<size_t>(y)*width+x]=0xff000000|HsvToRgb(x*360.0f/maxX,1-y/maxY,1);
     return pixels;
 }
 std::vector<std::uint32_t> BrightnessPixels(int width,int height,float hue,float saturation){
+    if(width<=0||height<=0)return {};
+    const float maxY=static_cast<float>(std::max(1,height-1));
     std::vector<std::uint32_t> pixels(static_cast<size_t>(width)*height);
-    for(int y=0;y<height;++y){const auto rgb=0xff000000|HsvToRgb(hue,saturation,1-y/static_cast<float>(height-1));std::fill_n(pixels.begin()+static_cast<size_t>(y)*width,width,rgb);}
+    for(int y=0;y<height;++y){const auto rgb=0xff000000|HsvToRgb(hue,saturation,1-y/maxY);std::fill_n(pixels.begin()+static_cast<size_t>(y)*width,width,rgb);}
     return pixels;
 }
 void ColorFieldPosition(D2D1_RECT_F bounds,D2D1_POINT_2F point,float& hue,float& saturation){
-    hue=std::clamp((point.x-bounds.left)/(bounds.right-bounds.left),0.0f,1.0f)*360;
-    saturation=1-std::clamp((point.y-bounds.top)/(bounds.bottom-bounds.top),0.0f,1.0f);
+    const float w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    if(w<=0||h<=0)return;
+    hue=std::clamp((point.x-bounds.left)/w,0.0f,1.0f)*360;
+    saturation=1-std::clamp((point.y-bounds.top)/h,0.0f,1.0f);
 }
 void DrawColorField(ID2D1RenderTarget* target,ID2D1SolidColorBrush* brush,ID2D1Bitmap* bitmap,D2D1_RECT_F bounds,float hue,float saturation){
     if(!bitmap)return;target->DrawBitmap(bitmap,bounds);
