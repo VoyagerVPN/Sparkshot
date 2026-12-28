@@ -15,6 +15,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <d2d1effects.h>
 #include <dwrite.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -42,6 +43,13 @@ constexpr UINT FrameMessage = WM_APP + 3;
 constexpr UINT ReviewFrameMessage = WM_APP + 4;
 constexpr const wchar_t* MainWindowClass = L"Sparkshot.Native";
 constexpr const wchar_t* SurfaceWindowClass = L"Sparkshot.Surface";
+// Встроенные GUID эффектов D2D1 избавляют от линковки dxguid.lib и внешних зависимостей.
+constexpr GUID kClsidD2D1ConvolveMatrix = {
+    0x407f8c08, 0x5533, 0x4331, {0xa3, 0x41, 0x23, 0xcc, 0x38, 0x77, 0x84, 0x3e}
+};
+constexpr GUID kClsidD2D1UnPremultiply = {
+    0xfb9ac489, 0xad8d, 0x41ed, {0x99, 0x99, 0xbb, 0x63, 0x47, 0xd1, 0x10, 0xf7}
+};
 constexpr int ToolCount = static_cast<int>(Tool::Fill) + 1;
 constexpr std::array<TextId, ToolCount> ToolNames{
     TextId::ToolSelect, TextId::ToolPen, TextId::ToolLine, TextId::ToolArrow,
@@ -270,6 +278,18 @@ struct App::Impl {
     ComPtr<ID2D1Bitmap> toolsCacheBitmap, actionsCacheBitmap;
     ToolsCacheKey toolsCacheKey{};
     ActionsCacheKey actionsCacheKey{};
+    struct PixelateBounds {
+        int left{}, top{}, right{}, bottom{}, width{}, height{}, block{}, cols{}, rows{};
+        bool operator==(const PixelateBounds& o) const noexcept {
+            return left == o.left && top == o.top && right == o.right && bottom == o.bottom && block == o.block;
+        }
+    };
+    struct PixelateCacheEntry {
+        PixelateBounds bounds;
+        ComPtr<ID2D1Bitmap1> bitmap;
+    };
+    ComPtr<ID2D1Effect> pixelateConvolveX, pixelateConvolveY, pixelateUnpremul;
+    std::vector<PixelateCacheEntry> pixelateCache;
     bool toolsCacheValid{}, actionsCacheValid{};
     mutable bool pickerCacheValid{};
     mutable int pickerCacheX{-1}, pickerCacheY{-1};
@@ -727,6 +747,7 @@ struct App::Impl {
             s.pendingSceneDirty = {};
         }
         ResetPickerCache();
+        pixelateCache.clear();
     }
 
     void DropRenderResources(bool resetDevice = false) noexcept {
@@ -736,6 +757,10 @@ struct App::Impl {
         inkStyle.Reset();
         toolsCacheBitmap.Reset();
         actionsCacheBitmap.Reset();
+        pixelateConvolveX.Reset();
+        pixelateConvolveY.Reset();
+        pixelateUnpremul.Reset();
+        pixelateCache.clear();
         toolsCacheValid = false;
         actionsCacheValid = false;
         brush.Reset();
@@ -1256,6 +1281,7 @@ struct App::Impl {
             mode = Mode::None;
             status.clear();
             ResetPickerCache();
+            pixelateCache.clear();
             SelectTool(Tool::Select);
 
             SetupCaptureSurfaces();
@@ -2104,8 +2130,258 @@ struct App::Impl {
         }
     }
 
+    PixelateBounds ComputePixelateBounds(const Annotation& a) const noexcept {
+        if (a.points.empty()) return {};
+        const auto r = Normalize(a.points.front(), a.points.back());
+        const int block = std::max(2, a.pixelSize);
+        const int left = std::clamp(static_cast<int>(r.left), 0, image.width);
+        const int top = std::clamp(static_cast<int>(r.top), 0, image.height);
+        const int right = std::clamp(static_cast<int>(std::ceil(r.right)), left, image.width);
+        const int bottom = std::clamp(static_cast<int>(std::ceil(r.bottom)), top, image.height);
+        const int width = right - left;
+        const int height = bottom - top;
+        if (width <= 0 || height <= 0) return {};
+        const int cols = (width + block - 1) / block;
+        const int rows = (height + block - 1) / block;
+        return {left, top, right, bottom, width, height, block, cols, rows};
+    }
+
+    ID2D1Bitmap* FindPixelateBitmap(const PixelateBounds& bounds) const noexcept {
+        for (const auto& entry : pixelateCache) {
+            if (entry.bounds == bounds) return entry.bitmap.Get();
+        }
+        return nullptr;
+    }
+
+    ComPtr<ID2D1Bitmap1> BuildPixelateBitmap(ID2D1DeviceContext* ctx, const PixelateBounds& b) {
+        if (!ctx || b.width <= 0 || b.height <= 0 || b.cols <= 0 || b.rows <= 0 || b.block < 2) return {};
+        if (b.cols > std::numeric_limits<int>::max() / b.block ||
+            b.rows > std::numeric_limits<int>::max() / b.block) {
+            return {};
+        }
+        const int paddedW = b.cols * b.block;
+        const int paddedH = b.rows * b.block;
+        const UINT32 maxDim = renderer.MaximumBitmapSize();
+        if (maxDim > 0 && (static_cast<UINT32>(paddedW) > maxDim || static_cast<UINT32>(paddedH) > maxDim)) {
+            return {};
+        }
+
+        const RECT crop{b.left, b.top, b.right, b.bottom};
+        bool anyHit = false;
+        for (const auto& s : surfaces) {
+            const RECT vr = s.virtualRect();
+            RECT hit{};
+            if (!IntersectRect(&hit, &crop, &vr)) continue;
+            if (!s.background) return {};
+            anyHit = true;
+        }
+        if (!anyHit) return {};
+
+        // Используем FP16 для промежуточного premultiplied-усреднения, чтобы неполный угловой блок
+        // (например 1×1 при block=96) не терял точность и не обнулялся в 8-битном UNORM.
+        const DXGI_FORMAT workFormat = ctx->IsDxgiFormatSupported(DXGI_FORMAT_R16G16B16A16_FLOAT)
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+            : DXGI_FORMAT_B8G8R8A8_UNORM;
+        const auto fmtWork = D2D1::PixelFormat(workFormat, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        const auto fmtOut = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+
+        ComPtr<ID2D1Image> prevTarget;
+        D2D1_MATRIX_3X2_F prevTransform{};
+        ctx->GetTarget(&prevTarget);
+        ctx->GetTransform(&prevTransform);
+        struct TargetRestore {
+            ID2D1DeviceContext* dc{};
+            ID2D1Image* prev{};
+            D2D1_MATRIX_3X2_F transform{};
+            ~TargetRestore() {
+                if (dc) {
+                    dc->SetTransform(transform);
+                    dc->SetTarget(prev);
+                }
+            }
+        } restore{ctx, prevTarget.Get(), prevTransform};
+
+        int curW = paddedW;
+        int curH = paddedH;
+        ComPtr<ID2D1Bitmap1> cur;
+        if (FAILED(ctx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(curW), static_cast<UINT32>(curH)), nullptr, 0,
+                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmtWork, 96, 96), &cur)) || !cur) {
+            return {};
+        }
+
+        ctx->SetTarget(cur.Get());
+        ctx->BeginDraw();
+        ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+        // Внешняя область [width..paddedW, height..paddedH] остаётся прозрачной для честной нормировки краёв.
+        ctx->Clear(D2D1::ColorF(0, 0.0f));
+        ctx->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, static_cast<float>(b.width), static_cast<float>(b.height)),
+            D2D1_ANTIALIAS_MODE_ALIASED);
+        ctx->Clear(D2D1::ColorF(0x000000, 1.0f));
+        ctx->PopAxisAlignedClip();
+        for (const auto& s : surfaces) {
+            const RECT vr = s.virtualRect();
+            RECT hit{};
+            if (!IntersectRect(&hit, &crop, &vr)) continue;
+            const D2D1_RECT_F dst = D2D1::RectF(
+                static_cast<float>(hit.left - b.left), static_cast<float>(hit.top - b.top),
+                static_cast<float>(hit.right - b.left), static_cast<float>(hit.bottom - b.top));
+            const D2D1_RECT_F src = D2D1::RectF(
+                static_cast<float>(hit.left - s.offsetX), static_cast<float>(hit.top - s.offsetY),
+                static_cast<float>(hit.right - s.offsetX), static_cast<float>(hit.bottom - s.offsetY));
+            ctx->DrawBitmap(s.background.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, src);
+        }
+        if (FAILED(ctx->EndDraw())) return {};
+
+        int rem = b.block;
+        while (rem > 1 && (rem % 2) == 0) {
+            const int nw = curW / 2;
+            const int nh = curH / 2;
+            ComPtr<ID2D1Bitmap1> nxt;
+            if (FAILED(ctx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(nw), static_cast<UINT32>(nh)), nullptr, 0,
+                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmtWork, 96, 96), &nxt)) || !nxt) {
+                return {};
+            }
+            ctx->SetTarget(nxt.Get());
+            ctx->BeginDraw();
+            ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+            ctx->Clear(D2D1::ColorF(0, 0.0f));
+            ctx->DrawBitmap(cur.Get(),
+                D2D1::RectF(0.0f, 0.0f, static_cast<float>(nw), static_cast<float>(nh)),
+                1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                D2D1::RectF(0.0f, 0.0f, static_cast<float>(curW), static_cast<float>(curH)));
+            if (FAILED(ctx->EndDraw())) return {};
+            cur = std::move(nxt);
+            curW = nw;
+            curH = nh;
+            rem /= 2;
+        }
+
+        ComPtr<ID2D1Bitmap1> downscaled = cur;
+        if (rem > 1) {
+            if (!pixelateConvolveX && FAILED(ctx->CreateEffect(kClsidD2D1ConvolveMatrix, &pixelateConvolveX))) return {};
+            if (!pixelateConvolveY && FAILED(ctx->CreateEffect(kClsidD2D1ConvolveMatrix, &pixelateConvolveY))) return {};
+            struct EffectInputClear {
+                ID2D1Effect* fx{};
+                ~EffectInputClear() { if (fx) fx->SetInput(0, nullptr); }
+            };
+            const std::vector<float> kernel(static_cast<size_t>(rem), 1.0f / static_cast<float>(rem));
+            const auto kernelBytes = reinterpret_cast<const BYTE*>(kernel.data());
+            const auto kernelSize = static_cast<UINT32>(kernel.size() * sizeof(float));
+
+            pixelateConvolveX->SetInput(0, cur.Get());
+            EffectInputClear clearX{pixelateConvolveX.Get()};
+            if (FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, static_cast<UINT32>(rem))) ||
+                FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, static_cast<UINT32>(1))) ||
+                FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, kernelBytes, kernelSize)) ||
+                FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET, D2D1::Vector2F(0.0f, 0.0f))) ||
+                FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_BORDER_MODE_SOFT)) ||
+                FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_DIVISOR, 1.0f)) ||
+                FAILED(pixelateConvolveX->SetValue(D2D1_CONVOLVEMATRIX_PROP_CLAMP_OUTPUT, TRUE))) {
+                return {};
+            }
+            ComPtr<ID2D1Bitmap1> mid;
+            if (FAILED(ctx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(b.cols), static_cast<UINT32>(curH)), nullptr, 0,
+                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmtWork, 96, 96), &mid)) || !mid) {
+                return {};
+            }
+            ComPtr<ID2D1Image> cxImg;
+            pixelateConvolveX->GetOutput(&cxImg);
+            ctx->SetTarget(mid.Get());
+            ctx->BeginDraw();
+            ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+            ctx->Clear(D2D1::ColorF(0, 0.0f));
+            for (int bx = 0; bx < b.cols; ++bx) {
+                const float sx = static_cast<float>(bx * rem + (rem / 2));
+                ctx->DrawImage(cxImg.Get(), D2D1::Point2F(static_cast<float>(bx), 0.0f),
+                    D2D1::RectF(sx, 0.0f, sx + 1.0f, static_cast<float>(curH)),
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            }
+            if (FAILED(ctx->EndDraw())) return {};
+
+            pixelateConvolveY->SetInput(0, mid.Get());
+            EffectInputClear clearY{pixelateConvolveY.Get()};
+            if (FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X, static_cast<UINT32>(1))) ||
+                FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y, static_cast<UINT32>(rem))) ||
+                FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX, kernelBytes, kernelSize)) ||
+                FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET, D2D1::Vector2F(0.0f, 0.0f))) ||
+                FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_BORDER_MODE_SOFT)) ||
+                FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_DIVISOR, 1.0f)) ||
+                FAILED(pixelateConvolveY->SetValue(D2D1_CONVOLVEMATRIX_PROP_CLAMP_OUTPUT, TRUE))) {
+                return {};
+            }
+            if (FAILED(ctx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(b.cols), static_cast<UINT32>(b.rows)), nullptr, 0,
+                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmtWork, 96, 96), &downscaled)) || !downscaled) {
+                return {};
+            }
+            ComPtr<ID2D1Image> cyImg;
+            pixelateConvolveY->GetOutput(&cyImg);
+            ctx->SetTarget(downscaled.Get());
+            ctx->BeginDraw();
+            ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+            ctx->Clear(D2D1::ColorF(0, 0.0f));
+            for (int by = 0; by < b.rows; ++by) {
+                const float sy = static_cast<float>(by * rem + (rem / 2));
+                ctx->DrawImage(cyImg.Get(), D2D1::Point2F(0.0f, static_cast<float>(by)),
+                    D2D1::RectF(0.0f, sy, static_cast<float>(b.cols), sy + 1.0f),
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            }
+            if (FAILED(ctx->EndDraw())) return {};
+        }
+
+        if (!pixelateUnpremul && FAILED(ctx->CreateEffect(kClsidD2D1UnPremultiply, &pixelateUnpremul))) return {};
+        pixelateUnpremul->SetInput(0, downscaled.Get());
+        struct UnpremulClear {
+            ID2D1Effect* fx{};
+            ~UnpremulClear() { if (fx) fx->SetInput(0, nullptr); }
+        } clearUp{pixelateUnpremul.Get()};
+        ComPtr<ID2D1Image> upImg;
+        pixelateUnpremul->GetOutput(&upImg);
+        ComPtr<ID2D1Bitmap1> outBmp;
+        if (FAILED(ctx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(b.cols), static_cast<UINT32>(b.rows)), nullptr, 0,
+                D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmtOut, 96, 96), &outBmp)) || !outBmp) {
+            return {};
+        }
+        ctx->SetTarget(outBmp.Get());
+        ctx->BeginDraw();
+        ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+        ctx->DrawImage(upImg.Get(), D2D1::Point2F(0.0f, 0.0f),
+            D2D1::RectF(0.0f, 0.0f, static_cast<float>(b.cols), static_cast<float>(b.rows)),
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
+        if (FAILED(ctx->EndDraw())) return {};
+        return outBmp;
+    }
+
+    void PreparePixelateCaches(ID2D1DeviceContext* ctx, bool includePreview = true) {
+        if (!ctx) return;
+        std::vector<PixelateCacheEntry> nextCache;
+        const auto ensure = [&](const Annotation& a) {
+            if (a.tool != Tool::Pixelate) return;
+            const auto bounds = ComputePixelateBounds(a);
+            if (bounds.width <= 0 || bounds.height <= 0) return;
+            for (const auto& entry : nextCache) {
+                if (entry.bounds == bounds) return;
+            }
+            for (auto& entry : pixelateCache) {
+                if (entry.bounds == bounds && entry.bitmap) {
+                    nextCache.push_back(std::move(entry));
+                    return;
+                }
+            }
+            if (auto bmp = BuildPixelateBitmap(ctx, bounds)) {
+                nextCache.push_back({bounds, std::move(bmp)});
+            }
+        };
+        for (const auto& a : annotations) {
+            if (a) ensure(*a);
+        }
+        if (includePreview && (mode == Mode::Drawing || mode == Mode::MovingObject)) {
+            ensure(preview);
+        }
+        pixelateCache = std::move(nextCache);
+    }
+
     void DrawAnnotation(ID2D1RenderTarget* canvas, ID2D1SolidColorBrush* paint, const Annotation& a,
-                        ID2D1Bitmap* source, D2D1_POINT_2F sourceOrigin) const {
+                        ID2D1Bitmap* source, D2D1_POINT_2F sourceOrigin, bool allowGpuCache = true) const {
         if (a.points.empty()) return;
         SetColor(paint, a.color);
         const auto p = a.points.front(), q = a.points.back();
@@ -2189,53 +2465,49 @@ struct App::Impl {
                     D2D1::RectF(p.x - halfW, p.y - 15.0f, p.x + halfW, p.y + 15.0f), paint);
             }
         } else if (a.tool == Tool::Pixelate) {
-            const auto r = Normalize(p, q);
-            const int block = std::max(2, a.pixelSize);
-            const int left = std::clamp(static_cast<int>(r.left), 0, image.width);
-            const int top = std::clamp(static_cast<int>(r.top), 0, image.height);
-            const int right = std::clamp(static_cast<int>(std::ceil(r.right)), left, image.width);
-            const int bottom = std::clamp(static_cast<int>(std::ceil(r.bottom)), top, image.height);
-            const int w = right - left, h = bottom - top;
-            if (w == 0 || h == 0) return;
-            std::vector<std::uint32_t> cropPixels;
-            if (!ReadCropPixels(left, top, w, h, cropPixels)) return;
-            // Компактная текстура cols×rows (в ~block² раз меньше RAM и загрузки на GPU) + точное клиппирование краёв.
-            const int cols = (w + block - 1) / block;
-            const int rows = (h + block - 1) / block;
-            std::vector<std::uint32_t> blocks(static_cast<size_t>(cols) * static_cast<size_t>(rows));
-            for (int by = 0; by < rows; ++by) {
-                const int y0 = by * block;
-                const int y1 = std::min(h, y0 + block);
-                for (int bx = 0; bx < cols; ++bx) {
-                    const int x0 = bx * block;
-                    const int x1 = std::min(w, x0 + block);
-                    unsigned rr = 0, gg = 0, bb = 0, count = 0;
-                    for (int sy = y0; sy < y1; ++sy) {
-                        const auto* row = cropPixels.data() + static_cast<size_t>(sy) * static_cast<size_t>(w);
-                        for (int sx = x0; sx < x1; ++sx) {
-                            const auto pixel = row[sx];
-                            rr += (pixel >> 16) & 255;
-                            gg += (pixel >> 8) & 255;
-                            bb += pixel & 255;
-                            ++count;
+            const auto bounds = ComputePixelateBounds(a);
+            if (bounds.width <= 0 || bounds.height <= 0) return;
+            ComPtr<ID2D1Bitmap> bitmap;
+            if (allowGpuCache) bitmap = FindPixelateBitmap(bounds);
+            if (!bitmap) {
+                // Резервный путь через ReadCropPixels только для программного ID2D1DCRenderTarget или лимита GPU.
+                std::vector<std::uint32_t> cropPixels;
+                if (!ReadCropPixels(bounds.left, bounds.top, bounds.width, bounds.height, cropPixels)) return;
+                std::vector<std::uint32_t> blocks(static_cast<size_t>(bounds.cols) * static_cast<size_t>(bounds.rows));
+                for (int by = 0; by < bounds.rows; ++by) {
+                    const int y0 = by * bounds.block;
+                    const int y1 = std::min(bounds.height, y0 + bounds.block);
+                    for (int bx = 0; bx < bounds.cols; ++bx) {
+                        const int x0 = bx * bounds.block;
+                        const int x1 = std::min(bounds.width, x0 + bounds.block);
+                        unsigned rr = 0, gg = 0, bb = 0, count = 0;
+                        for (int sy = y0; sy < y1; ++sy) {
+                            const auto* row = cropPixels.data() + static_cast<size_t>(sy) * static_cast<size_t>(bounds.width);
+                            for (int sx = x0; sx < x1; ++sx) {
+                                const auto pixel = row[sx];
+                                rr += (pixel >> 16) & 255;
+                                gg += (pixel >> 8) & 255;
+                                bb += pixel & 255;
+                                ++count;
+                            }
                         }
+                        blocks[static_cast<size_t>(by) * static_cast<size_t>(bounds.cols) + static_cast<size_t>(bx)] =
+                            count ? (0xff000000u | ((rr / count) << 16) | ((gg / count) << 8) | (bb / count)) : 0xff000000u;
                     }
-                    blocks[static_cast<size_t>(by) * static_cast<size_t>(cols) + static_cast<size_t>(bx)] =
-                        count ? (0xff000000u | ((rr / count) << 16) | ((gg / count) << 8) | (bb / count)) : 0xff000000u;
+                }
+                if (FAILED(canvas->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(bounds.cols), static_cast<UINT32>(bounds.rows)),
+                        blocks.data(), static_cast<UINT32>(bounds.cols) * 4,
+                        D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96), &bitmap))) {
+                    return;
                 }
             }
-            ComPtr<ID2D1Bitmap> bitmap;
-            if (SUCCEEDED(canvas->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(cols), static_cast<UINT32>(rows)),
-                    blocks.data(), static_cast<UINT32>(cols) * 4,
-                    D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96), &bitmap))) {
-                const D2D1_RECT_F clip = D2D1::RectF(static_cast<float>(left), static_cast<float>(top),
-                    static_cast<float>(right), static_cast<float>(bottom));
-                const D2D1_RECT_F aligned = D2D1::RectF(static_cast<float>(left), static_cast<float>(top),
-                    static_cast<float>(left + cols * block), static_cast<float>(top + rows * block));
-                canvas->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
-                canvas->DrawBitmap(bitmap.Get(), aligned, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-                canvas->PopAxisAlignedClip();
-            }
+            const D2D1_RECT_F clip = D2D1::RectF(static_cast<float>(bounds.left), static_cast<float>(bounds.top),
+                static_cast<float>(bounds.right), static_cast<float>(bounds.bottom));
+            const D2D1_RECT_F aligned = D2D1::RectF(static_cast<float>(bounds.left), static_cast<float>(bounds.top),
+                static_cast<float>(bounds.left + bounds.cols * bounds.block), static_cast<float>(bounds.top + bounds.rows * bounds.block));
+            canvas->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            canvas->DrawBitmap(bitmap.Get(), aligned, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            canvas->PopAxisAlignedClip();
         }
     }
 
@@ -2604,6 +2876,7 @@ struct App::Impl {
             }
         } lockGuard{s.surface, ctx, lock};
 
+        PreparePixelateCaches(ctx);
         CacheSurfaceAnnotations(s, ctx);
         SyncLiveStroke(ctx);
         PreparePalette(ctx);
@@ -2785,6 +3058,7 @@ struct App::Impl {
                             drawSource = composedSourceBmp.Get();
                         }
                         if (SUCCEEDED(d2dHr) && drawSource) {
+                            PreparePixelateCaches(ctx, false);
                             ctx->SetTarget(targetBmp.Get());
                             ctx->BeginDraw();
                             ctx->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(-x), static_cast<float>(-y)));
@@ -2877,7 +3151,7 @@ struct App::Impl {
                     canvas->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(-x), static_cast<float>(-y)));
                     const D2D1_POINT_2F origin{static_cast<float>(x), static_cast<float>(y)};
                     canvas->DrawBitmap(bg.Get(), D2D1::RectF(origin.x, origin.y, origin.x + width, origin.y + height));
-                    for (const auto& a : annotations) DrawAnnotation(canvas.Get(), paint.Get(), *a, bg.Get(), origin);
+                    for (const auto& a : annotations) DrawAnnotation(canvas.Get(), paint.Get(), *a, bg.Get(), origin, false);
                     hr = canvas->EndDraw();
                     if (SUCCEEDED(hr)) {
                         auto* pixels = static_cast<std::uint32_t*>(bits);
