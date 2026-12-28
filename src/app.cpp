@@ -402,12 +402,34 @@ struct App::Impl {
     struct ExportScope {
         Impl& app;
         bool committed{};
+        bool overlayHidden{};
         explicit ExportScope(Impl& self) noexcept : app(self) { app.Transition(SessionState::Exporting); }
         ExportScope(const ExportScope&) = delete;
         ExportScope& operator=(const ExportScope&) = delete;
+        void HideOverlay() noexcept {
+            if (app.headless || overlayHidden) return;
+            for (const auto& s : app.surfaces) {
+                if (s.hwnd) ShowWindow(s.hwnd, SW_HIDE);
+            }
+            if (app.window && IsWindowVisible(app.window)) ShowWindow(app.window, SW_HIDE);
+            overlayHidden = true;
+        }
         void Commit() noexcept { committed = true; }
         ~ExportScope() {
-            if (!committed && app.state == SessionState::Exporting) app.Transition(SessionState::Editing);
+            if (!committed) {
+                if (app.state == SessionState::Exporting) app.Transition(SessionState::Editing);
+                if (overlayHidden && !app.headless) {
+                    for (const auto& s : app.surfaces) {
+                        if (s.hwnd) ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    if (!app.surfaces.empty()) {
+                        if (const HWND primaryHwnd = app.OverlayWindow()) {
+                            SetForegroundWindow(primaryHwnd);
+                            SetFocus(primaryHwnd);
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -2575,7 +2597,9 @@ struct App::Impl {
         if (state != SessionState::Editing || !selected || dragging || image.pixels.empty()) return;
         CommitText();
         ExportScope exportScope(*this);
-        CopyImage(Export(), window);
+        const Image exported = Export();
+        exportScope.HideOverlay();
+        CopyImage(exported, window);
         exportScope.Commit();
         FinishCapture();
     }
@@ -4090,7 +4114,9 @@ void App::Impl::Save() {
     if (state != SessionState::Editing || !selected || dragging || image.pixels.empty()) return;
     CommitText();
     ExportScope exportScope(*this);
-    const auto file = SaveScreenshot(folder, EncodePng(Export()));
+    const Image exported = Export();
+    exportScope.HideOverlay();
+    const auto file = SaveScreenshot(folder, EncodePng(exported));
     if (!headless && window) {
         NOTIFYICONDATAW icon{sizeof(icon)};
         icon.hWnd = window;
