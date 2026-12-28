@@ -4,6 +4,7 @@
 #include "settings_ids.h"
 #include "drawing.hpp"
 #include "image.hpp"
+#include "capture_gpu.hpp"
 #include "ui.hpp"
 #include "save.hpp"
 #include "fill.hpp"
@@ -24,6 +25,7 @@
 #include <cassert>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <stdexcept>
@@ -166,7 +168,8 @@ struct App::Impl {
         int width{}, height{};
         float uiScale{1.0f};
         Renderer::Surface surface;
-        ComPtr<ID2D1Bitmap> background;
+        ComPtr<ID3D11Texture2D> gpuTexture;
+        ComPtr<ID2D1Bitmap1> background;
         ComPtr<ID2D1BitmapRenderTarget> annotationTarget;
         ComPtr<ID2D1Bitmap> annotationBitmap;
         bool annotationsDirty{true};
@@ -268,6 +271,9 @@ struct App::Impl {
     ToolsCacheKey toolsCacheKey{};
     ActionsCacheKey actionsCacheKey{};
     bool toolsCacheValid{}, actionsCacheValid{};
+    mutable bool pickerCacheValid{};
+    mutable int pickerCacheX{-1}, pickerCacheY{-1};
+    mutable std::uint32_t pickerCacheRgb{};
     std::vector<SurfaceState> surfaces;
 
     ~Impl() {
@@ -392,11 +398,108 @@ struct App::Impl {
         return true;
     }
 
+    bool HasCapture() const noexcept {
+        if (image.width <= 0 || image.height <= 0 || surfaces.empty()) return false;
+        for (const auto& s : surfaces) {
+            if (s.gpuTexture && s.background) return true;
+        }
+        return !image.pixels.empty();
+    }
+
+    void ResetPickerCache() const noexcept {
+        pickerCacheValid = false;
+        pickerCacheX = -1;
+        pickerCacheY = -1;
+        pickerCacheRgb = 0;
+    }
+
+    std::uint32_t SamplePixelRgb(int x, int y) const noexcept {
+        if (pickerCacheValid && pickerCacheX == x && pickerCacheY == y) {
+            return pickerCacheRgb;
+        }
+        std::uint32_t rgb = 0;
+        bool found = false;
+        bool resolved = false;
+        const POINT pt{x, y};
+        for (const auto& s : surfaces) {
+            const RECT vr = s.virtualRect();
+            if (!PtInRect(&vr, pt)) continue;
+            found = true;
+            if (s.gpuTexture && renderer.Device() && renderer.Immediate()) {
+                rgb = SampleGpuPixel(renderer.Device(), renderer.Immediate(), s.gpuTexture.Get(),
+                    x - s.offsetX, y - s.offsetY) & 0xffffffu;
+                resolved = true;
+            } else if (!image.pixels.empty() && x >= 0 && y >= 0 && x < image.width && y < image.height) {
+                rgb = image.pixels[static_cast<size_t>(y) * image.width + x] & 0xffffffu;
+                resolved = true;
+            }
+            break;
+        }
+        if (!found) {
+            rgb = 0;
+            resolved = true;
+        }
+        if (resolved) {
+            pickerCacheValid = true;
+            pickerCacheX = x;
+            pickerCacheY = y;
+            pickerCacheRgb = rgb;
+        }
+        return rgb;
+    }
+
+    bool ReadCropPixels(int x, int y, int width, int height, std::vector<std::uint32_t>& outPixels) const {
+        if (width <= 0 || height <= 0) return false;
+        if (x > std::numeric_limits<int>::max() - width || y > std::numeric_limits<int>::max() - height) return false;
+        const size_t w = static_cast<size_t>(width);
+        const size_t h = static_cast<size_t>(height);
+        if (w > std::numeric_limits<size_t>::max() / h) return false;
+        outPixels.assign(w * h, 0xff000000u);
+        const RECT crop{x, y, x + width, y + height};
+        bool anyHit = false;
+        for (const auto& s : surfaces) {
+            const RECT vr = s.virtualRect();
+            RECT hit{};
+            if (!IntersectRect(&hit, &crop, &vr)) continue;
+            const RECT localRect{
+                hit.left - s.offsetX,
+                hit.top - s.offsetY,
+                hit.right - s.offsetX,
+                hit.bottom - s.offsetY
+            };
+            std::uint32_t* dst = outPixels.data()
+                + static_cast<size_t>(hit.top - y) * w
+                + static_cast<size_t>(hit.left - x);
+            if (s.gpuTexture && renderer.Device() && renderer.Immediate()) {
+                if (!ReadGpuRect(renderer.Device(), renderer.Immediate(), s.gpuTexture.Get(),
+                        localRect, dst, width)) {
+                    return false;
+                }
+                anyHit = true;
+            } else if (!image.pixels.empty() && hit.left >= 0 && hit.top >= 0 &&
+                       hit.right <= image.width && hit.bottom <= image.height) {
+                const int hitW = hit.right - hit.left;
+                const int hitH = hit.bottom - hit.top;
+                for (int row = 0; row < hitH; ++row) {
+                    const auto* srcRow = image.pixels.data()
+                        + static_cast<size_t>(hit.top + row) * static_cast<size_t>(image.width)
+                        + static_cast<size_t>(hit.left);
+                    auto* dstRow = dst + static_cast<size_t>(row) * w;
+                    for (int col = 0; col < hitW; ++col) dstRow[col] = srcRow[col] | 0xff000000u;
+                }
+                anyHit = true;
+            } else {
+                return false;
+            }
+        }
+        return anyHit;
+    }
+
     bool IsEditing() const noexcept { return state == SessionState::Editing; }
     bool CanRender() const noexcept { return state == SessionState::Capturing || state == SessionState::Editing; }
     bool CanExport() const noexcept {
         return (state == SessionState::Editing || state == SessionState::Exporting) &&
-               selected && !image.pixels.empty() && image.width > 0 && image.height > 0;
+               selected && HasCapture();
     }
 
     struct ExportScope {
@@ -610,6 +713,7 @@ struct App::Impl {
             s.annotationBitmap.Reset();
             s.annotationTarget.Reset();
             s.background.Reset();
+            s.gpuTexture.Reset();
             s.surface.Release(ctx, dcomp);
             s.annotationsDirty = true;
             s.cachedExcludedObject = -2;
@@ -622,6 +726,7 @@ struct App::Impl {
             s.pendingDrawDirty = {};
             s.pendingSceneDirty = {};
         }
+        ResetPickerCache();
     }
 
     void DropRenderResources(bool resetDevice = false) noexcept {
@@ -1061,6 +1166,31 @@ struct App::Impl {
         }
     }
 
+    void BindCapturedMonitors(std::vector<CapturedMonitor>&& capturedMonitors) {
+        if (capturedMonitors.size() != surfaces.size()) {
+            throw LocalizedError(TextId::ErrorCouldNotCaptureTheDesktop);
+        }
+        for (auto& cm : capturedMonitors) {
+            bool matched = false;
+            for (auto& s : surfaces) {
+                if (s.gpuTexture) continue;
+                if (s.screenX == cm.screenRect.left && s.screenY == cm.screenRect.top &&
+                    s.width == cm.width && s.height == cm.height) {
+                    if (!cm.texture || !cm.bitmap) {
+                        throw LocalizedError(TextId::ErrorCouldNotCaptureTheDesktop);
+                    }
+                    s.offsetX = cm.offsetX;
+                    s.offsetY = cm.offsetY;
+                    s.gpuTexture = std::move(cm.texture);
+                    s.background = std::move(cm.bitmap);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) throw LocalizedError(TextId::ErrorCouldNotCaptureTheDesktop);
+        }
+    }
+
     void Capture(bool fromTray = false, bool menuJustClosed = false) {
         if (folderDialogOpen) return;
         if (menuTracking) {
@@ -1086,24 +1216,36 @@ struct App::Impl {
             }
             WaitForDesktopClear(settingsVisible || menuJustClosed);
 
-            auto captured = demo ? DemoImage() : CaptureDesktop();
-            if (headless && command.find(L"--vary-demo") != std::wstring::npos && ++demoGeneration % 2 == 0) {
-                // Разные изображения и размеры только для изолированной проверки смены снимка.
-                constexpr int width = 1000, height = 700;
-                std::vector<std::uint32_t> pixels(static_cast<size_t>(width) * height);
-                for (int y = 0; y < height; ++y) {
-                    for (int x = 0; x < width; ++x) {
-                        const auto pixel = captured.pixels[static_cast<size_t>(y) * captured.width + x];
-                        pixels[static_cast<size_t>(y) * width + x] =
-                            (pixel & 0xff00ff00) | ((pixel & 0xff) << 16) | ((pixel >> 16) & 0xff);
+            CaptureSession captureSession;
+            if (demo) {
+                auto captured = DemoImage();
+                if (headless && command.find(L"--vary-demo") != std::wstring::npos && ++demoGeneration % 2 == 0) {
+                    // Разные изображения и размеры только для изолированной проверки смены снимка.
+                    constexpr int width = 1000, height = 700;
+                    std::vector<std::uint32_t> pixels(static_cast<size_t>(width) * height);
+                    for (int y = 0; y < height; ++y) {
+                        for (int x = 0; x < width; ++x) {
+                            const auto pixel = captured.pixels[static_cast<size_t>(y) * captured.width + x];
+                            pixels[static_cast<size_t>(y) * width + x] =
+                                (pixel & 0xff00ff00) | ((pixel & 0xff) << 16) | ((pixel >> 16) & 0xff);
+                        }
                     }
+                    captured.width = width;
+                    captured.height = height;
+                    captured.pixels = std::move(pixels);
                 }
-                captured.width = width;
-                captured.height = height;
-                captured.pixels = std::move(pixels);
+                image = std::move(captured);
+            } else {
+                // Вооружаем DuplicateOutput1 до создания свежих окон оверлея, перекрывая ожидание кадра 0.
+                EnsureSharedResources();
+                captureSession.Arm(renderer.Device(), UseSoftwareRenderer());
+                const RECT vb = captureSession.VirtualBounds();
+                const int vw = vb.right - vb.left;
+                const int vh = vb.bottom - vb.top;
+                if (vw <= 0 || vh <= 0) throw LocalizedError(TextId::ErrorCouldNotCaptureTheDesktop);
+                image = {vb.left, vb.top, vw, vh, {}};
             }
 
-            image = std::move(captured);
             restoreSettings = returning;
             selected = false;
             selection = {};
@@ -1113,9 +1255,20 @@ struct App::Impl {
             redoStack.clear();
             mode = Mode::None;
             status.clear();
+            ResetPickerCache();
             SelectTool(Tool::Select);
 
             SetupCaptureSurfaces();
+            if (demo) {
+                EnsureSharedResources();
+                if (surfaces.empty()) throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
+                auto cm = CaptureSession::CreateFromImage(renderer.Device(), renderer.Context(), image);
+                surfaces[0].gpuTexture = std::move(cm.texture);
+                surfaces[0].background = std::move(cm.bitmap);
+            } else {
+                BindCapturedMonitors(
+                    captureSession.AcquireAndFinish(renderer.Device(), renderer.Immediate(), renderer.Context()));
+            }
             guides = (GetKeyState(VK_TAB) & 0x8000) != 0;
             if (!hotkeyAvailable)
                 status = FormatLocalized(Text(TextId::IsInUseCaptureIsAvailableFromTheSparkshotTrayIco), HotkeyName());
@@ -1170,6 +1323,9 @@ struct App::Impl {
     }
 
     void EnsureSharedResources() {
+        if (renderer.Device() && FAILED(renderer.Device()->GetDeviceRemovedReason())) {
+            DropRenderResources(true);
+        }
         renderer.Initialize(factory.Get(), UseSoftwareRenderer());
         ID2D1DeviceContext* ctx = renderer.Context();
         if (!ctx) throw LocalizedError(TextId::ErrorCouldNotInitializeSparkshotGraphics);
@@ -1188,7 +1344,7 @@ struct App::Impl {
     }
 
     bool EnsureSurfaceResources(SurfaceState& s) {
-        if (!s.hwnd || image.pixels.empty()) return false;
+        if (!s.hwnd || !HasCapture()) return false;
         if (!headless && IsIconic(s.hwnd)) return false;
         RECT r{};
         GetClientRect(s.hwnd, &r);
@@ -1198,15 +1354,26 @@ struct App::Impl {
         const UINT32 maxDim = renderer.MaximumBitmapSize();
         const UINT32 needDim = static_cast<UINT32>(std::max<LONG>({r.right, r.bottom, s.width, s.height}));
         if (maxDim > 0 && needDim > maxDim && renderer.Hardware() && !forceSoftware) {
+            if (image.pixels.empty()) {
+                throw LocalizedError(TextId::ErrorCouldNotInitializeSparkshotGraphics);
+            }
             forceSoftware = true;
             DropRenderResources(true);
             EnsureSharedResources();
         }
 
+        if (s.gpuTexture) {
+            ComPtr<ID3D11Device> texDevice;
+            s.gpuTexture->GetDevice(&texDevice);
+            if (texDevice.Get() != renderer.Device()) {
+                s.background.Reset();
+                s.gpuTexture.Reset();
+            }
+        }
+
         if (!s.surface.Valid() || s.surface.Width() != static_cast<UINT>(r.right) || s.surface.Height() != static_cast<UINT>(r.bottom)) {
             s.annotationBitmap.Reset();
             s.annotationTarget.Reset();
-            s.background.Reset();
             s.surface.Release(renderer.Context());
             s.surface = renderer.CreateSurface(factory.Get(), s.hwnd, static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), headless, UseSoftwareRenderer());
             s.slotReady = WaitForSingleObject(s.surface.FrameReady(), 0) == WAIT_OBJECT_0;
@@ -1219,14 +1386,29 @@ struct App::Impl {
             s.pendingSceneDirty = {};
         }
 
-        if (!s.background) {
+        if (!s.gpuTexture || !s.background) {
             if (s.offsetX < 0 || s.offsetY < 0 || s.width <= 0 || s.height <= 0 ||
                 s.offsetX + s.width > image.width || s.offsetY + s.height > image.height) {
                 throw LocalizedError(TextId::ErrorCouldNotInitializeSparkshotGraphics);
             }
-            const std::uint32_t* slice = image.pixels.data() + static_cast<size_t>(s.offsetY) * image.width + s.offsetX;
-            const auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
-            if (FAILED(renderer.Context()->CreateBitmap(D2D1::SizeU(s.width, s.height), slice, static_cast<UINT32>(image.width) * 4, props, &s.background)) || !s.background) {
+            if (s.gpuTexture && !s.background) {
+                ComPtr<IDXGISurface> dxgiSurface;
+                const auto props = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                    96.0f, 96.0f);
+                if (FAILED(s.gpuTexture.As(&dxgiSurface)) ||
+                    FAILED(renderer.Context()->CreateBitmapFromDxgiSurface(dxgiSurface.Get(), &props, &s.background)) ||
+                    !s.background) {
+                    throw LocalizedError(TextId::ErrorCouldNotInitializeSparkshotGraphics);
+                }
+            } else if (!image.pixels.empty() &&
+                       s.offsetX == 0 && s.offsetY == 0 &&
+                       s.width == image.width && s.height == image.height) {
+                auto cm = CaptureSession::CreateFromImage(renderer.Device(), renderer.Context(), image);
+                s.gpuTexture = std::move(cm.texture);
+                s.background = std::move(cm.bitmap);
+            } else {
                 throw LocalizedError(TextId::ErrorCouldNotInitializeSparkshotGraphics);
             }
         }
@@ -2015,19 +2197,21 @@ struct App::Impl {
             const int bottom = std::clamp(static_cast<int>(std::ceil(r.bottom)), top, image.height);
             const int w = right - left, h = bottom - top;
             if (w == 0 || h == 0) return;
+            std::vector<std::uint32_t> cropPixels;
+            if (!ReadCropPixels(left, top, w, h, cropPixels)) return;
             // Компактная текстура cols×rows (в ~block² раз меньше RAM и загрузки на GPU) + точное клиппирование краёв.
             const int cols = (w + block - 1) / block;
             const int rows = (h + block - 1) / block;
             std::vector<std::uint32_t> blocks(static_cast<size_t>(cols) * static_cast<size_t>(rows));
             for (int by = 0; by < rows; ++by) {
-                const int y0 = top + by * block;
-                const int y1 = std::min(bottom, y0 + block);
+                const int y0 = by * block;
+                const int y1 = std::min(h, y0 + block);
                 for (int bx = 0; bx < cols; ++bx) {
-                    const int x0 = left + bx * block;
-                    const int x1 = std::min(right, x0 + block);
+                    const int x0 = bx * block;
+                    const int x1 = std::min(w, x0 + block);
                     unsigned rr = 0, gg = 0, bb = 0, count = 0;
                     for (int sy = y0; sy < y1; ++sy) {
-                        const auto* row = image.pixels.data() + static_cast<size_t>(sy) * static_cast<size_t>(image.width);
+                        const auto* row = cropPixels.data() + static_cast<size_t>(sy) * static_cast<size_t>(w);
                         for (int sx = x0; sx < x1; ++sx) {
                             const auto pixel = row[sx];
                             rr += (pixel >> 16) & 255;
@@ -2208,7 +2392,7 @@ struct App::Impl {
         SetColor(paint, 0xffffff);
         canvas->DrawRectangle(D2D1::RectF(lx + 60, ly + 60, lx + 66, ly + 66), paint, 1);
         wchar_t hex[12]{};
-        swprintf_s(hex, L"#%06X", image.pixels[static_cast<size_t>(y) * image.width + x] & 0xffffffu);
+        swprintf_s(hex, L"#%06X", SamplePixelRgb(x, y));
         Label(canvas, paint, hex, D2D1::RectF(lx + 15, ly + 128, lx + 126, ly + 150), 0xffffff, true);
         canvas->SetTransform(prev);
     }
@@ -2252,6 +2436,14 @@ struct App::Impl {
             for (auto& s : surfaces) s.framePending = false;
             return;
         }
+        // При живом захвате нет CPU-копии экрана: закрываем сессию и сбрасываем устройство для следующих снимков.
+        if (image.pixels.empty()) {
+            const std::wstring message = ErrorText(error);
+            FinishCapture();
+            DropRenderResources(true);
+            NotifyTrayError(message);
+            return;
+        }
         ++deviceRecoveryCount;
         if (deviceRecoveryCount == 1) {
             DropRenderResources(true);
@@ -2274,6 +2466,14 @@ struct App::Impl {
         if (headless) {
             DropRenderResources(true);
             throw LocalizedError(TextId::ErrorFramePresentationError, std::to_wstring(static_cast<unsigned>(result)));
+        }
+        // При живом захвате нет CPU-копии экрана: закрываем сессию и сбрасываем устройство для следующих снимков.
+        if (image.pixels.empty()) {
+            const std::wstring message = FormatLocalized(Text(TextId::ErrorFramePresentationError), std::to_wstring(static_cast<unsigned>(result)));
+            FinishCapture();
+            DropRenderResources(true);
+            NotifyTrayError(message);
+            return;
         }
         ++deviceRecoveryCount;
         if (deviceRecoveryCount == 1) {
@@ -2315,7 +2515,7 @@ struct App::Impl {
     }
 
     bool PaintSurface(SurfaceState& s) {
-        if (!CanRender() || image.pixels.empty()) return false;
+        if (!CanRender() || !HasCapture()) return false;
         if (!EnsureSurfaceResources(s)) {
             s.framePending = false;
             return false;
@@ -2463,7 +2663,7 @@ struct App::Impl {
     }
 
     void PaintReadySurfaces(bool waitCommit = false) {
-        if (!CanRender() || image.pixels.empty()) return;
+        if (!CanRender() || !HasCapture()) return;
         if (dragging && DraggingFrame()) {
             SampleFramePointer();
             RequestDragFrames();
@@ -2496,11 +2696,8 @@ struct App::Impl {
         const int height = std::clamp(static_cast<int>(selection.bottom) - y, 1, image.height - y);
         Image result{x, y, width, height, {}};
         if (annotations.empty()) {
-            result.pixels.resize(static_cast<size_t>(width) * height);
-            for (int row = 0; row < height; ++row) {
-                std::copy_n(image.pixels.data() + static_cast<size_t>(y + row) * image.width + x, width,
-                    result.pixels.data() + static_cast<size_t>(row) * width);
-            }
+            if (!ReadCropPixels(x, y, width, height, result.pixels))
+                throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
             return result;
         }
 
@@ -2510,59 +2707,129 @@ struct App::Impl {
             ID2D1DeviceContext* ctx = renderer.Context();
             const UINT32 maxDim = renderer.MaximumBitmapSize();
             if (ctx && maxDim > 0 && static_cast<UINT32>(width) <= maxDim && static_cast<UINT32>(height) <= maxDim) {
-                const auto fmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
-                ComPtr<ID2D1Bitmap1> targetBmp, sourceBmp, stagingBmp;
-                ComPtr<ID2D1SolidColorBrush> paint;
-                const std::uint32_t* cropOrigin = image.pixels.data() + static_cast<size_t>(y) * image.width + x;
-                HRESULT d2dHr = ctx->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0,
-                    D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmt, 96, 96), &targetBmp);
-                if (SUCCEEDED(d2dHr)) {
-                    d2dHr = ctx->CreateBitmap(D2D1::SizeU(width, height), cropOrigin, static_cast<UINT32>(image.width) * 4,
-                        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, fmt, 96, 96), &sourceBmp);
+                const RECT cropRect{x, y, x + width, y + height};
+                const SurfaceState* singleSurface = nullptr;
+                bool hasAnyIntersection = false;
+                bool allHaveBackground = true;
+                for (const auto& s : surfaces) {
+                    const RECT vr = s.virtualRect();
+                    RECT hit{};
+                    if (!IntersectRect(&hit, &cropRect, &vr)) continue;
+                    hasAnyIntersection = true;
+                    if (!s.background) {
+                        allHaveBackground = false;
+                        break;
+                    }
+                    if (!singleSurface &&
+                        vr.left <= cropRect.left && vr.top <= cropRect.top &&
+                        vr.right >= cropRect.right && vr.bottom >= cropRect.bottom) {
+                        singleSurface = &s;
+                    }
                 }
-                if (SUCCEEDED(d2dHr)) {
-                    d2dHr = ctx->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0,
-                        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt, 96, 96), &stagingBmp);
-                }
-                if (SUCCEEDED(d2dHr)) d2dHr = ctx->CreateSolidColorBrush(D2D1::ColorF(color), &paint);
-                if (SUCCEEDED(d2dHr) && targetBmp && sourceBmp && stagingBmp && paint) {
-                    ComPtr<ID2D1Image> prevTarget;
-                    ctx->GetTarget(&prevTarget);
-                    struct TargetRestore {
-                        ID2D1DeviceContext* dc{};
-                        ID2D1Image* prev{};
-                        ~TargetRestore() { if (dc) dc->SetTarget(prev); }
-                    } restore{ctx, prevTarget.Get()};
-                    ctx->SetTarget(targetBmp.Get());
-                    ctx->BeginDraw();
-                    ctx->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(-x), static_cast<float>(-y)));
-                    const D2D1_POINT_2F origin{static_cast<float>(x), static_cast<float>(y)};
-                    ctx->DrawBitmap(sourceBmp.Get(), D2D1::RectF(origin.x, origin.y, origin.x + width, origin.y + height));
-                    for (const auto& a : annotations) DrawAnnotation(ctx, paint.Get(), *a, sourceBmp.Get(), origin);
-                    d2dHr = ctx->EndDraw();
-                    ctx->SetTarget(prevTarget.Get());
-                    restore.dc = nullptr;
-                    if (SUCCEEDED(d2dHr)) d2dHr = stagingBmp->CopyFromBitmap(nullptr, targetBmp.Get(), nullptr);
+                if (hasAnyIntersection && allHaveBackground) {
+                    const auto fmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+                    ComPtr<ID2D1Bitmap1> targetBmp, composedSourceBmp, stagingBmp;
+                    ComPtr<ID2D1SolidColorBrush> paint;
+                    HRESULT d2dHr = ctx->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0,
+                        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmt, 96, 96), &targetBmp);
+                    if (SUCCEEDED(d2dHr) && !singleSurface) {
+                        d2dHr = ctx->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0,
+                            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, fmt, 96, 96), &composedSourceBmp);
+                    }
                     if (SUCCEEDED(d2dHr)) {
-                        D2D1_MAPPED_RECT mapped{};
-                        if (SUCCEEDED(stagingBmp->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
-                            struct UnmapGuard {
-                                ID2D1Bitmap1* bmp{};
-                                ~UnmapGuard() { if (bmp) bmp->Unmap(); }
-                            } unmap{stagingBmp.Get()};
-                            result.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
-                            for (int row = 0; row < height; ++row) {
-                                const auto* srcRow = reinterpret_cast<const std::uint32_t*>(mapped.bits + static_cast<size_t>(row) * mapped.pitch);
-                                auto* dstRow = result.pixels.data() + static_cast<size_t>(row) * static_cast<size_t>(width);
-                                for (int col = 0; col < width; ++col) dstRow[col] = srcRow[col] | 0xff000000u;
+                        d2dHr = ctx->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0,
+                            D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, fmt, 96, 96), &stagingBmp);
+                    }
+                    if (SUCCEEDED(d2dHr)) d2dHr = ctx->CreateSolidColorBrush(D2D1::ColorF(color), &paint);
+                    if (SUCCEEDED(d2dHr) && targetBmp && stagingBmp && paint && (singleSurface || composedSourceBmp)) {
+                        ComPtr<ID2D1Image> prevTarget;
+                        D2D1_MATRIX_3X2_F prevTransform{};
+                        ctx->GetTarget(&prevTarget);
+                        ctx->GetTransform(&prevTransform);
+                        struct TargetRestore {
+                            ID2D1DeviceContext* dc{};
+                            ID2D1Image* prev{};
+                            D2D1_MATRIX_3X2_F transform{};
+                            ~TargetRestore() {
+                                if (dc) {
+                                    dc->SetTransform(transform);
+                                    dc->SetTarget(prev);
+                                }
                             }
-                            return result;
+                        } restore{ctx, prevTarget.Get(), prevTransform};
+
+                        ID2D1Bitmap* drawSource = nullptr;
+                        D2D1_POINT_2F drawSourceOrigin{static_cast<float>(x), static_cast<float>(y)};
+                        if (singleSurface) {
+                            drawSource = singleSurface->background.Get();
+                            drawSourceOrigin = {static_cast<float>(singleSurface->offsetX), static_cast<float>(singleSurface->offsetY)};
+                        } else {
+                            ctx->SetTarget(composedSourceBmp.Get());
+                            ctx->BeginDraw();
+                            ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+                            ctx->Clear(D2D1::ColorF(0x000000, 1.0f));
+                            for (const auto& s : surfaces) {
+                                const RECT vr = s.virtualRect();
+                                RECT hit{};
+                                if (!IntersectRect(&hit, &cropRect, &vr)) continue;
+                                const D2D1_RECT_F dst = D2D1::RectF(
+                                    static_cast<float>(hit.left - x), static_cast<float>(hit.top - y),
+                                    static_cast<float>(hit.right - x), static_cast<float>(hit.bottom - y));
+                                const D2D1_RECT_F src = D2D1::RectF(
+                                    static_cast<float>(hit.left - s.offsetX), static_cast<float>(hit.top - s.offsetY),
+                                    static_cast<float>(hit.right - s.offsetX), static_cast<float>(hit.bottom - s.offsetY));
+                                ctx->DrawBitmap(s.background.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, src);
+                            }
+                            d2dHr = ctx->EndDraw();
+                            ctx->SetTarget(nullptr);
+                            drawSource = composedSourceBmp.Get();
+                        }
+                        if (SUCCEEDED(d2dHr) && drawSource) {
+                            ctx->SetTarget(targetBmp.Get());
+                            ctx->BeginDraw();
+                            ctx->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(-x), static_cast<float>(-y)));
+                            const D2D1_RECT_F dstRect = D2D1::RectF(
+                                static_cast<float>(x), static_cast<float>(y),
+                                static_cast<float>(x + width), static_cast<float>(y + height));
+                            const D2D1_RECT_F srcRect = D2D1::RectF(
+                                static_cast<float>(x) - drawSourceOrigin.x,
+                                static_cast<float>(y) - drawSourceOrigin.y,
+                                static_cast<float>(x + width) - drawSourceOrigin.x,
+                                static_cast<float>(y + height) - drawSourceOrigin.y);
+                            ctx->DrawBitmap(drawSource, dstRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, srcRect);
+                            for (const auto& a : annotations) DrawAnnotation(ctx, paint.Get(), *a, drawSource, drawSourceOrigin);
+                            d2dHr = ctx->EndDraw();
+                        }
+                        ctx->SetTransform(prevTransform);
+                        ctx->SetTarget(prevTarget.Get());
+                        restore.dc = nullptr;
+                        if (SUCCEEDED(d2dHr)) d2dHr = stagingBmp->CopyFromBitmap(nullptr, targetBmp.Get(), nullptr);
+                        if (SUCCEEDED(d2dHr)) {
+                            D2D1_MAPPED_RECT mapped{};
+                            if (SUCCEEDED(stagingBmp->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+                                struct UnmapGuard {
+                                    ID2D1Bitmap1* bmp{};
+                                    ~UnmapGuard() { if (bmp) bmp->Unmap(); }
+                                } unmap{stagingBmp.Get()};
+                                result.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+                                for (int row = 0; row < height; ++row) {
+                                    const auto* srcRow = reinterpret_cast<const std::uint32_t*>(mapped.bits + static_cast<size_t>(row) * mapped.pitch);
+                                    auto* dstRow = result.pixels.data() + static_cast<size_t>(row) * static_cast<size_t>(width);
+                                    for (int col = 0; col < width; ++col) dstRow[col] = srcRow[col] | 0xff000000u;
+                                }
+                                return result;
+                            }
                         }
                     }
                 }
             }
         } catch (...) {
             // Резервный программный путь ниже обработает сверхбольшие выделения или сброс устройства.
+        }
+
+        std::vector<std::uint32_t> cropPixels;
+        if (!ReadCropPixels(x, y, width, height, cropPixels)) {
+            throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
         }
 
         struct MemoryDc {
@@ -2602,8 +2869,7 @@ struct App::Impl {
             if (SUCCEEDED(hr)) {
                 ComPtr<ID2D1Bitmap> bg;
                 ComPtr<ID2D1SolidColorBrush> paint;
-                const std::uint32_t* cropOrigin = image.pixels.data() + static_cast<size_t>(y) * image.width + x;
-                hr = canvas->CreateBitmap(D2D1::SizeU(width, height), cropOrigin, static_cast<UINT32>(image.width) * 4,
+                hr = canvas->CreateBitmap(D2D1::SizeU(width, height), cropPixels.data(), static_cast<UINT32>(width) * 4,
                     D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)), &bg);
                 if (SUCCEEDED(hr)) hr = canvas->CreateSolidColorBrush(D2D1::ColorF(color), &paint);
                 if (SUCCEEDED(hr) && paint) {
@@ -2627,7 +2893,7 @@ struct App::Impl {
     }
 
     void Copy() {
-        if (state != SessionState::Editing || !selected || dragging || image.pixels.empty()) return;
+        if (state != SessionState::Editing || !selected || dragging || !HasCapture()) return;
         CommitText();
         ExportScope exportScope(*this);
         const Image exported = Export();
@@ -3006,7 +3272,7 @@ struct App::Impl {
     }
 
     void Down(D2D1_POINT_2F point, HWND sourceHwnd) {
-        if (!IsEditing() || image.pixels.empty()) return;
+        if (!IsEditing() || !HasCapture()) return;
         point.x = std::clamp(point.x, 0.0f, static_cast<float>(image.width));
         point.y = std::clamp(point.y, 0.0f, static_cast<float>(image.height));
         if (palette) { PaletteDown(point, sourceHwnd); return; }
@@ -3051,7 +3317,7 @@ struct App::Impl {
         if (PickerAtMouse()) {
             const int x = std::clamp(static_cast<int>(point.x), 0, image.width - 1);
             const int y = std::clamp(static_cast<int>(point.y), 0, image.height - 1);
-            color = image.pixels[static_cast<size_t>(y) * image.width + x] & 0xffffffu;
+            color = SamplePixelRgb(x, y);
             RequestFrame();
             return;
         }
@@ -3216,7 +3482,7 @@ struct App::Impl {
     }
 
     void Move(D2D1_POINT_2F point) {
-        if (!IsEditing() || image.pixels.empty()) return;
+        if (!IsEditing() || !HasCapture()) return;
         if (textDragging) {
             mouse = point;
             preview.points.front() = D2D1::Point2F(
@@ -3276,7 +3542,7 @@ struct App::Impl {
     }
 
     void Up(D2D1_POINT_2F point) {
-        if (!IsEditing() || image.pixels.empty()) return;
+        if (!IsEditing() || !HasCapture()) return;
         if (textDragging) { Move(point); textDragging = false; ReleaseCaptureSafe(); SetFocus(edit); RefreshCursor(); return; }
         if (textSelecting) { SelectTextAt(point, true); textSelecting = false; ReleaseCaptureSafe(); return; }
         if (paletteDrag) { mouse = point; PaletteValue(point); paletteDrag = 0; ReleaseCaptureSafe(); return; }
@@ -3325,7 +3591,7 @@ struct App::Impl {
     }
 
     void Key(WPARAM key) {
-        if (!IsEditing() || image.pixels.empty()) return;
+        if (!IsEditing() || !HasCapture()) return;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (palette) { if (key == VK_ESCAPE || key == VK_RETURN) ClosePalette(); return; }
         if (key == VK_ESCAPE) {
@@ -3343,7 +3609,7 @@ struct App::Impl {
     }
 
     void Wheel(int delta, UINT modifiers) {
-        if (!IsEditing() || image.pixels.empty()) return;
+        if (!IsEditing() || !HasCapture()) return;
         RefreshCursor(true);
         wheelRemainder += delta;
         const int steps = wheelRemainder / WHEEL_DELTA;
@@ -3944,12 +4210,12 @@ struct App::Impl {
         case WM_CAPTURECHANGED: CancelPointerInteraction(); return 0;
         case WM_CANCELMODE: CancelPointerInteraction(); break;
         case WM_LBUTTONDOWN:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             Down(CanvasPointFromLParam(hwnd, lparam), hwnd);
             RefreshCursor();
             return 0;
         case WM_MOUSEMOVE:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             if (!mouseInside || hoverSurfaceHwnd != hwnd) {
                 mouseInside = true;
                 hoverSurfaceHwnd = hwnd;
@@ -3982,22 +4248,22 @@ struct App::Impl {
             }
             break;
         case WM_LBUTTONUP:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             Up(CanvasPointFromLParam(hwnd, lparam));
             RefreshCursor();
             return 0;
         case WM_KEYDOWN:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             Modifier(wparam, true);
             Key(wparam);
             RefreshCursor();
             return 0;
         case WM_KEYUP:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             Modifier(wparam, false);
             return 0;
         case WM_RBUTTONUP:
-            if (IsEditing() && !dragging && selected && !image.pixels.empty()) {
+            if (IsEditing() && !dragging && selected && HasCapture()) {
                 mouse = CanvasPointFromLParam(hwnd, lparam);
                 if (!palette) OpenPalette(mouse);
             }
@@ -4050,15 +4316,15 @@ struct App::Impl {
             break;
         }
         case WM_SYSKEYDOWN:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             if (wparam == VK_MENU || wparam == VK_SHIFT || wparam == VK_TAB) { Modifier(wparam, true); return 0; }
             break;
         case WM_SYSKEYUP:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             if (wparam == VK_MENU || wparam == VK_SHIFT || wparam == VK_TAB) { Modifier(wparam, false); return 0; }
             break;
         case WM_MOUSEWHEEL:
-            if (!IsEditing() || image.pixels.empty()) return 0;
+            if (!IsEditing() || !HasCapture()) return 0;
             Wheel(GET_WHEEL_DELTA_WPARAM(wparam), GET_KEYSTATE_WPARAM(wparam));
             RefreshCursor();
             return 0;
@@ -4164,7 +4430,7 @@ struct App::Impl {
 };
 
 void App::Impl::Save() {
-    if (state != SessionState::Editing || !selected || dragging || image.pixels.empty()) return;
+    if (state != SessionState::Editing || !selected || dragging || !HasCapture()) return;
     CommitText();
     ExportScope exportScope(*this);
     const Image exported = Export();
