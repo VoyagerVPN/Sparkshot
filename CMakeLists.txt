@@ -33,6 +33,7 @@ add_library(SparkshotCore OBJECT
     src/settings_view.cpp src/settings_view.hpp
     src/localization.cpp src/localization.hpp
     src/image.cpp src/image.hpp
+    src/capture_gpu.cpp src/capture_gpu.hpp
     src/ui.cpp src/ui.hpp
     src/save.cpp src/save.hpp
     src/fill.cpp src/fill.hpp
@@ -68,3 +69,16 @@ target_include_directories(SparkshotLocalizationTest PRIVATE src assets)
 target_compile_definitions(SparkshotLocalizationTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(SparkshotLocalizationTest PRIVATE ${SPARKSHOT_COMPILE_OPTS})
 target_link_options(SparkshotLocalizationTest PRIVATE ${SPARKSHOT_LINK_OPTS})
+
+add_executable(SparkshotCaptureGpuTest EXCLUDE_FROM_ALL
+    tests/capture-gpu-test.cpp
+    src/capture_gpu.cpp
+    src/image.cpp
+    src/localization.cpp
+    src/renderer.cpp
+    src/Sparkshot.rc)
+target_include_directories(SparkshotCaptureGpuTest PRIVATE src assets third_party/libdeflate)
+target_compile_definitions(SparkshotCaptureGpuTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(SparkshotCaptureGpuTest PRIVATE ${SPARKSHOT_COMPILE_OPTS})
+target_link_libraries(SparkshotCaptureGpuTest PRIVATE ${SPARKSHOT_LIBS} libdeflate)
+target_link_options(SparkshotCaptureGpuTest PRIVATE ${SPARKSHOT_LINK_OPTS})
