@@ -169,16 +169,16 @@ struct App::Impl {
         ComPtr<ID2D1Bitmap> background;
         ComPtr<ID2D1BitmapRenderTarget> annotationTarget;
         ComPtr<ID2D1Bitmap> annotationBitmap;
-        ComPtr<ID2D1BitmapRenderTarget> sceneTarget;
-        ComPtr<ID2D1Bitmap> sceneBitmap;
         bool annotationsDirty{true};
         int cachedExcludedObject{-2};
         bool sceneDirty{true};
         bool framePending{};
         bool slotReady{};
         RECT previousOverlay{};
+        RECT previousHoverBounds{};
         RECT previousFrameBounds{};
         RECT pendingDrawDirty{};
+        RECT pendingSceneDirty{};
 
         RECT virtualRect() const noexcept { return {offsetX, offsetY, offsetX + width, offsetY + height}; }
         RECT localBounds() const noexcept { return {0, 0, width, height}; }
@@ -522,11 +522,12 @@ struct App::Impl {
         bool anyMarked = false;
         for (auto& s : surfaces) {
             if (virtualDirty) {
-                RECT vr = s.virtualRect();
-                RECT hit{};
-                if (!IntersectRect(&hit, virtualDirty, &vr)) continue;
+                const RECT hit = ToLocalClipped(s, *virtualDirty);
+                if (IsRectEmpty(&hit)) continue;
+                if (sceneChanged) UnionRect(&s.pendingSceneDirty, &s.pendingSceneDirty, &hit);
+            } else if (sceneChanged) {
+                s.sceneDirty = true;
             }
-            if (sceneChanged) s.sceneDirty = true;
             s.framePending = true;
             anyMarked = true;
         }
@@ -606,8 +607,6 @@ struct App::Impl {
         ID2D1DeviceContext* ctx = renderer.Context();
         IDCompositionDevice* dcomp = renderer.DComp();
         for (auto& s : surfaces) {
-            s.sceneBitmap.Reset();
-            s.sceneTarget.Reset();
             s.annotationBitmap.Reset();
             s.annotationTarget.Reset();
             s.background.Reset();
@@ -618,8 +617,10 @@ struct App::Impl {
             s.framePending = false;
             s.slotReady = false;
             s.previousOverlay = {};
+            s.previousHoverBounds = {};
             s.previousFrameBounds = {};
             s.pendingDrawDirty = {};
+            s.pendingSceneDirty = {};
         }
     }
 
@@ -1203,8 +1204,6 @@ struct App::Impl {
         }
 
         if (!s.surface.Valid() || s.surface.Width() != static_cast<UINT>(r.right) || s.surface.Height() != static_cast<UINT>(r.bottom)) {
-            s.sceneBitmap.Reset();
-            s.sceneTarget.Reset();
             s.annotationBitmap.Reset();
             s.annotationTarget.Reset();
             s.background.Reset();
@@ -1214,8 +1213,10 @@ struct App::Impl {
             s.annotationsDirty = true;
             s.sceneDirty = true;
             s.previousOverlay = {};
+            s.previousHoverBounds = {};
             s.previousFrameBounds = {};
             s.pendingDrawDirty = {};
+            s.pendingSceneDirty = {};
         }
 
         if (!s.background) {
@@ -1382,6 +1383,54 @@ struct App::Impl {
         return -1;
     }
 
+    D2D1_RECT_F ToolHintBounds() const {
+        const auto panel = Tools();
+        const float sc = UiScaleFor(selection);
+        const RECT mon = MonitorBoundsFor(panel);
+        const float minX = static_cast<float>(mon.left) + 8.0f * sc;
+        const float maxX = std::max(minX, static_cast<float>(mon.right) - 215.0f * sc);
+        const float minY = static_cast<float>(mon.top) + 8.0f * sc;
+        const float maxY = std::max(minY, static_cast<float>(mon.bottom) - 42.0f * sc);
+        const float x = std::clamp(panel.left - 205.0f * sc, minX, maxX);
+        const float y = std::clamp(mouse.y - 18.0f * sc, minY, maxY);
+        return D2D1::RectF(x, y, x + 198.0f * sc, y + 34.0f * sc);
+    }
+
+    RECT HoverPaintBounds() const {
+        if (hover < 0 || dragging || palette) return {};
+        D2D1_RECT_F area{};
+        float sc = UiScaleFor(selection);
+        if (hover == ToolCount + 7) {
+            if (mode == Mode::Creating) return {};
+            area = CloseButton();
+            sc = PrimaryUiScale();
+        } else {
+            if (!ToolsVisible()) return {};
+            if (hover < ToolCount) area = ToolButton(hover);
+            else if (hover <= ToolCount + 1) area = UndoButton(hover == ToolCount + 1);
+            else if (hover == ToolCount + 2) area = ColorButton();
+            else if (hover <= ToolCount + 6) area = ActionButtons()[hover - (ToolCount + 3)];
+            else return {};
+            if (hover <= ToolCount + 2) {
+                const auto hint = ToolHintBounds();
+                area = D2D1::RectF(
+                    std::min(area.left, hint.left), std::min(area.top, hint.top),
+                    std::max(area.right, hint.right), std::max(area.bottom, hint.bottom));
+            }
+        }
+        // Запас покрывает тень всплывающей подсказки (+3/+7*sc) и сглаженные края кнопки.
+        const LONG pad = static_cast<LONG>(std::ceil(10.0f * sc));
+        RECT bounds{
+            static_cast<LONG>(std::floor(area.left)) - pad,
+            static_cast<LONG>(std::floor(area.top)) - pad,
+            static_cast<LONG>(std::ceil(area.right)) + pad,
+            static_cast<LONG>(std::ceil(area.bottom)) + pad
+        };
+        const RECT frame{0, 0, image.width, image.height};
+        IntersectRect(&bounds, &bounds, &frame);
+        return bounds;
+    }
+
     void EnsurePanelCaches(ID2D1DeviceContext* ctx) {
         if (!ToolsVisible() || !ctx) return;
         const int toolsHover = (hover >= 0 && hover <= ToolCount + 2) ? hover : -1;
@@ -1498,17 +1547,13 @@ struct App::Impl {
                 D2D1::RectF(actions.left - padL, actions.top - padT, actions.right + padR, actions.bottom + padB));
         }
         if (hover >= 0 && hover <= ToolCount + 2) {
-            const RECT mon = MonitorBoundsFor(panel);
             const auto hint = hover < ToolCount ? ToolName(hover)
                 : hover == ToolCount ? Text(TextId::UndoCtrlZ)
                 : hover == ToolCount + 1 ? Text(TextId::RedoCtrlY)
                 : Text(TextId::Color);
-            const float minX = static_cast<float>(mon.left) + 8.0f * sc;
-            const float maxX = std::max(minX, static_cast<float>(mon.right) - 215.0f * sc);
-            const float minY = static_cast<float>(mon.top) + 8.0f * sc;
-            const float maxY = std::max(minY, static_cast<float>(mon.bottom) - 42.0f * sc);
-            const float x = std::clamp(panel.left - 205.0f * sc, minX, maxX);
-            const float y = std::clamp(mouse.y - 18.0f * sc, minY, maxY);
+            const auto hintRect = ToolHintBounds();
+            const float x = hintRect.left;
+            const float y = hintRect.top;
             D2D1_MATRIX_3X2_F prev{};
             canvas->GetTransform(&prev);
             canvas->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(x, y)) * prev);
@@ -2125,34 +2170,6 @@ struct App::Impl {
         if (palette) PaintPalette(canvas, paint);
     }
 
-    void CacheSurfaceScene(SurfaceState& s, ID2D1DeviceContext* ctx) {
-        if (!s.sceneDirty && s.sceneBitmap) return;
-        if (!s.sceneTarget) {
-            const D2D1_SIZE_F rtSize = D2D1::SizeF(static_cast<float>(s.width), static_cast<float>(s.height));
-            const D2D1_PIXEL_FORMAT rtFmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
-            if (FAILED(ctx->CreateCompatibleRenderTarget(&rtSize, nullptr, &rtFmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &s.sceneTarget))) {
-                throw LocalizedError(TextId::ErrorCouldNotCacheTheEditor);
-            }
-        }
-        ComPtr<ID2D1SolidColorBrush> paint;
-        if (FAILED(s.sceneTarget->CreateSolidColorBrush(D2D1::ColorF(0xffffff), &paint)) || !paint) {
-            throw LocalizedError(TextId::ErrorCouldNotCacheTheEditor);
-        }
-        s.sceneTarget->BeginDraw();
-        struct EndDrawGuard {
-            ID2D1RenderTarget* rt{};
-            bool closed{};
-            ~EndDrawGuard() { if (rt && !closed) rt->EndDraw(); }
-        } endGuard{s.sceneTarget.Get(), false};
-        DrawScene(s.sceneTarget.Get(), paint.Get(), s, nullptr);
-        endGuard.closed = true;
-        const HRESULT result = s.sceneTarget->EndDraw();
-        if (FAILED(result)) throw LocalizedError(TextId::ErrorCouldNotRenderTheEditor);
-        s.sceneBitmap.Reset();
-        if (FAILED(s.sceneTarget->GetBitmap(&s.sceneBitmap))) throw LocalizedError(TextId::ErrorCouldNotRetrieveTheEditorCache);
-        s.sceneDirty = false;
-    }
-
     void PaintPicker(ID2D1RenderTarget* canvas, ID2D1SolidColorBrush* paint, const SurfaceState& s) const {
         if (!PickerAtMouse()) return;
         const int x = std::clamp(static_cast<int>(mouse.x), 0, std::max(0, image.width - 1));
@@ -2307,6 +2324,8 @@ struct App::Impl {
         const RECT fullLocal = s.localBounds();
         RECT dirty{};
         bool partial = false;
+        RECT currentOverlay{};
+        RECT currentHoverBounds{};
         if (dragging) {
             if (DraggingFrame()) {
                 const RECT boundsLocal = ToLocalClipped(s, SelectionPaintBounds());
@@ -2341,17 +2360,26 @@ struct App::Impl {
             }
             partial = s.surface.FullPresented() && !EqualRect(&dirty, &fullLocal);
         } else {
-            const bool rebuild = s.sceneDirty || !s.sceneBitmap || !s.surface.FullPresented();
-            const RECT currentOverlay = ToLocalClipped(s, OverlayBounds());
-            if (rebuild) dirty = fullLocal;
-            else UnionRect(&dirty, &s.previousOverlay, &currentOverlay);
-            s.previousOverlay = currentOverlay;
-            s.previousFrameBounds = {};
+            const bool rebuild = s.sceneDirty || !s.surface.FullPresented();
+            currentOverlay = ToLocalClipped(s, OverlayBounds());
+            currentHoverBounds = ToLocalClipped(s, HoverPaintBounds());
+            if (rebuild) {
+                dirty = fullLocal;
+            } else {
+                UnionRect(&dirty, &s.previousOverlay, &currentOverlay);
+                UnionRect(&dirty, &dirty, &s.previousHoverBounds);
+                UnionRect(&dirty, &dirty, &currentHoverBounds);
+                UnionRect(&dirty, &dirty, &s.pendingSceneDirty);
+            }
             if (IsRectEmpty(&dirty)) {
+                s.previousOverlay = currentOverlay;
+                s.previousHoverBounds = currentHoverBounds;
+                s.previousFrameBounds = {};
+                s.pendingSceneDirty = {};
                 s.framePending = false;
                 return false;
             }
-            partial = !rebuild && s.surface.FullPresented();
+            partial = !rebuild && s.surface.FullPresented() && !EqualRect(&dirty, &fullLocal);
         }
 
         Renderer::Surface::DrawLock lock;
@@ -2380,7 +2408,6 @@ struct App::Impl {
         SyncLiveStroke(ctx);
         PreparePalette(ctx);
         EnsurePanelCaches(ctx);
-        if (!dragging) CacheSurfaceScene(s, ctx);
 
         const D2D1_POINT_2F targetOffset{
             static_cast<float>(lock.atlasOffset.x - lock.localRect.left),
@@ -2395,15 +2422,13 @@ struct App::Impl {
         ctx->BeginDraw();
         ctx->SetTransform(D2D1::Matrix3x2F::Identity());
         ctx->PushAxisAlignedClip(atlasClip, D2D1_ANTIALIAS_MODE_ALIASED);
+        RECT virtualClip = lock.localRect;
+        OffsetRect(&virtualClip, s.offsetX, s.offsetY);
+        DrawScene(ctx, brush.Get(), s, lock.partial ? &virtualClip : nullptr, targetOffset);
+        ctx->SetTransform(D2D1::Matrix3x2F::Translation(targetOffset.x - static_cast<float>(s.offsetX), targetOffset.y - static_cast<float>(s.offsetY)));
         if (dragging) {
-            RECT virtualClip = lock.localRect;
-            OffsetRect(&virtualClip, s.offsetX, s.offsetY);
-            DrawScene(ctx, brush.Get(), s, lock.partial ? &virtualClip : nullptr, targetOffset);
             PaintBrushPreview(ctx, brush.Get(), s);
         } else {
-            ctx->SetTransform(D2D1::Matrix3x2F::Translation(targetOffset.x, targetOffset.y));
-            ctx->DrawBitmap(s.sceneBitmap.Get());
-            ctx->SetTransform(D2D1::Matrix3x2F::Translation(targetOffset.x - static_cast<float>(s.offsetX), targetOffset.y - static_cast<float>(s.offsetY)));
             PaintPicker(ctx, brush.Get(), s);
             PaintBrushPreview(ctx, brush.Get(), s);
             if (PickerAtMouse()) PaintToolPointer(ctx, brush.Get(), ui::Icon::Eyedropper);
@@ -2418,7 +2443,15 @@ struct App::Impl {
         s.slotReady = false;
         if (dragging) {
             s.sceneDirty = true;
+            s.previousHoverBounds = {};
+            s.pendingSceneDirty = {};
             if (!(mode == Mode::Drawing && IsBrush(preview.tool))) s.previousOverlay = {};
+        } else {
+            s.sceneDirty = false;
+            s.previousOverlay = currentOverlay;
+            s.previousHoverBounds = currentHoverBounds;
+            s.previousFrameBounds = {};
+            s.pendingSceneDirty = {};
         }
         const HRESULT result = FAILED(drawHr) ? drawHr : endHr;
         if (FAILED(result)) {
@@ -3197,6 +3230,7 @@ struct App::Impl {
         if (paletteDrag) { mouse = point; PaletteValue(point); return; }
         point.x = std::clamp(point.x, 0.0f, static_cast<float>(image.width));
         point.y = std::clamp(point.y, 0.0f, static_cast<float>(image.height));
+        const RECT oldHoverBounds = dragging ? RECT{} : HoverPaintBounds();
         mouse = point;
         if (dragging) {
             const float dx = point.x - down.x, dy = point.y - down.y;
@@ -3222,8 +3256,23 @@ struct App::Impl {
         const int nextHover = HoverAt(point);
         const bool changed = nextHover != hover;
         hover = nextHover;
-        if (changed) RequestFrame(true);
-        else if (!palette) RequestOverlayFrames();
+        if (changed) {
+            const RECT newHoverBounds = HoverPaintBounds();
+            RECT dirty{};
+            UnionRect(&dirty, &oldHoverBounds, &newHoverBounds);
+            if (!IsRectEmpty(&dirty)) RequestFrame(true, &dirty);
+            if (!palette) RequestOverlayFrames();
+        } else if (!palette) {
+            if (hover >= 0 && hover <= ToolCount + 2) {
+                const RECT newHoverBounds = HoverPaintBounds();
+                if (!EqualRect(&oldHoverBounds, &newHoverBounds)) {
+                    RECT dirty{};
+                    UnionRect(&dirty, &oldHoverBounds, &newHoverBounds);
+                    if (!IsRectEmpty(&dirty)) RequestFrame(true, &dirty);
+                }
+            }
+            RequestOverlayFrames();
+        }
     }
 
     void Up(D2D1_POINT_2F point) {
@@ -3914,11 +3963,15 @@ struct App::Impl {
             return 0;
         case WM_MOUSELEAVE:
             if (hoverSurfaceHwnd == hwnd) {
+                const RECT oldHoverBounds = HoverPaintBounds();
                 mouseInside = false;
                 hoverSurfaceHwnd = nullptr;
                 cursorApplied = false;
-                if (hover != -1) { hover = -1; RequestFrame(true); }
-                else RequestOverlayFrames();
+                if (hover != -1) {
+                    hover = -1;
+                    if (!IsRectEmpty(&oldHoverBounds)) RequestFrame(true, &oldHoverBounds);
+                }
+                RequestOverlayFrames();
             }
             return 0;
         case WM_SETCURSOR:
@@ -4017,9 +4070,9 @@ struct App::Impl {
                 if (bounds.right > 0 && bounds.bottom > 0 &&
                     (s->surface.Width() != static_cast<UINT>(bounds.right) || s->surface.Height() != static_cast<UINT>(bounds.bottom))) {
                     s->surface.Release(renderer.Context(), renderer.DComp());
-                    s->sceneBitmap.Reset();
-                    s->sceneTarget.Reset();
                     s->sceneDirty = true;
+                    s->previousHoverBounds = {};
+                    s->pendingSceneDirty = {};
                     s->framePending = true;
                     WakeMessageLoop();
                 }
