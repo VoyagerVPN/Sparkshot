@@ -1,15 +1,37 @@
 #include "localization.hpp"
 #include "image.hpp"
-#include <wincodec.h>
-#include <wrl/client.h>
-#include <limits>
-#include <stdexcept>
+#include "libdeflate.h"
+#include <array>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
 
 namespace sparkshot {
-using Microsoft::WRL::ComPtr;
 namespace {
-void Check(HRESULT result) { if (FAILED(result)) throw LocalizedError(TextId::ErrorWindowsApiErrorWhileProcessingTheImage); }
+constexpr std::array<std::uint8_t, 8> kPngSignature{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+// Уровень 4 даёт лучший баланс скорости и размера внутри 4–6 и сжимает компактнее WIC.
+constexpr int kPngCompressionLevel = 4;
+
+void WriteBe32(std::uint8_t* dst, std::uint32_t value) noexcept {
+    dst[0] = static_cast<std::uint8_t>(value >> 24);
+    dst[1] = static_cast<std::uint8_t>(value >> 16);
+    dst[2] = static_cast<std::uint8_t>(value >> 8);
+    dst[3] = static_cast<std::uint8_t>(value);
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>& out, const char type[4], const std::uint8_t* data, size_t size) {
+    if (size > static_cast<size_t>(std::numeric_limits<std::int32_t>::max())) {
+        throw LocalizedError(TextId::ErrorCouldNotReadThePng);
+    }
+    const size_t offset = out.size();
+    out.resize(offset + 12 + size);
+    WriteBe32(out.data() + offset, static_cast<std::uint32_t>(size));
+    std::memcpy(out.data() + offset + 4, type, 4);
+    if (size > 0) std::memcpy(out.data() + offset + 8, data, size);
+    const std::uint32_t crc = libdeflate_crc32(0, out.data() + offset + 4, 4 + size);
+    WriteBe32(out.data() + offset + 8 + size, crc);
+}
 }
 
 Image CaptureDesktop() {
@@ -74,72 +96,79 @@ Image DemoImage() {
 }
 
 std::vector<std::uint8_t> EncodePng(const Image& image) {
-    if (image.width <= 0 || image.height <= 0 ||
-        image.pixels.size() < static_cast<size_t>(image.width) * static_cast<size_t>(image.height)) {
+    if (image.width <= 0 || image.height <= 0) {
         throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
     }
-    ComPtr<IWICImagingFactory> factory;
-    Check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
-    ComPtr<IStream> stream;
-    Check(CreateStreamOnHGlobal(nullptr, TRUE, &stream));
-    ComPtr<IWICBitmapEncoder> encoder;
-    Check(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder));
-    Check(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache));
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2> options;
-    Check(encoder->CreateNewFrame(&frame, &options));
-    if (options) {
-        PROPBAG2 option{};
-        option.pstrName = const_cast<LPOLESTR>(L"FilterOption");
-        VARIANT value{};
-        VariantInit(&value);
-        value.vt = VT_UI1;
-        value.bVal = static_cast<BYTE>(WICPngFilterSub);
-        options->Write(1, &option, &value);
+    const size_t width = static_cast<size_t>(image.width);
+    const size_t height = static_cast<size_t>(image.height);
+    if (width > std::numeric_limits<size_t>::max() / height ||
+        image.pixels.size() < width * height ||
+        width > (std::numeric_limits<size_t>::max() - 1) / 3) {
+        throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
     }
-    Check(frame->Initialize(options.Get()));
-    Check(frame->SetSize(static_cast<UINT>(image.width), static_cast<UINT>(image.height)));
+    const size_t rowStride = width * 3 + 1;
+    if (height > std::numeric_limits<size_t>::max() / rowStride) {
+        throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
+    }
+    const size_t rawBytes = rowStride * height;
 
-    // Скриншоты всегда непрозрачны: 24bppBGR на ~25% компактнее и заметно быстрее кодируется, чем 32bppBGRA.
-    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
-    Check(frame->SetPixelFormat(&format));
-    if (format == GUID_WICPixelFormat24bppBGR) {
-        const size_t stride = static_cast<size_t>(image.width) * 3;
-        std::vector<BYTE> row(stride);
-        for (int y = 0; y < image.height; ++y) {
-            const auto* src = image.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(image.width);
-            BYTE* dst = row.data();
-            for (int x = 0; x < image.width; ++x) {
-                const std::uint32_t px = src[x];
-                dst[0] = static_cast<BYTE>(px & 0xffu);
-                dst[1] = static_cast<BYTE>((px >> 8) & 0xffu);
-                dst[2] = static_cast<BYTE>((px >> 16) & 0xffu);
-                dst += 3;
-            }
-            Check(frame->WritePixels(1, static_cast<UINT>(stride), static_cast<UINT>(stride), row.data()));
+    // Скриншоты всегда непрозрачны: 24-битный RGB PNG с фильтром Sub (1) без зависимости от WIC.
+    // Буфер заполняется полностью ниже, поэтому пропускаем лишнее обнуление ~11 МБ на 2560x1440.
+    auto filtered = std::make_unique_for_overwrite<std::uint8_t[]>(rawBytes);
+    for (size_t y = 0; y < height; ++y) {
+        const auto* src = image.pixels.data() + y * width;
+        std::uint8_t* dst = filtered.get() + y * rowStride;
+        dst[0] = 1; // PNG filter type: Sub
+        dst += 1;
+        std::uint8_t prevR = 0;
+        std::uint8_t prevG = 0;
+        std::uint8_t prevB = 0;
+        for (size_t x = 0; x < width; ++x) {
+            const std::uint32_t px = src[x];
+            const auto r = static_cast<std::uint8_t>(px >> 16);
+            const auto g = static_cast<std::uint8_t>(px >> 8);
+            const auto b = static_cast<std::uint8_t>(px);
+            dst[0] = static_cast<std::uint8_t>(r - prevR);
+            dst[1] = static_cast<std::uint8_t>(g - prevG);
+            dst[2] = static_cast<std::uint8_t>(b - prevB);
+            prevR = r;
+            prevG = g;
+            prevB = b;
+            dst += 3;
         }
-    } else if (format == GUID_WICPixelFormat32bppBGRA) {
-        const size_t stride = static_cast<size_t>(image.width) * 4;
-        Check(frame->WritePixels(static_cast<UINT>(image.height), static_cast<UINT>(stride),
-            static_cast<UINT>(image.pixels.size() * 4),
-            reinterpret_cast<BYTE*>(const_cast<std::uint32_t*>(image.pixels.data()))));
-    } else {
-        throw LocalizedError(TextId::ErrorUnexpectedPngFormat);
     }
 
-    Check(frame->Commit());
-    Check(encoder->Commit());
-    STATSTG stats{};
-    Check(stream->Stat(&stats, STATFLAG_NONAME));
-    if (stats.cbSize.QuadPart > std::numeric_limits<ULONG>::max()) {
+    std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)> compressor(
+        libdeflate_alloc_compressor(kPngCompressionLevel), &libdeflate_free_compressor);
+    if (!compressor) throw LocalizedError(TextId::ErrorCouldNotPrepareTheImage);
+
+    const size_t bound = libdeflate_zlib_compress_bound(compressor.get(), rawBytes);
+    if (bound == 0 || bound == std::numeric_limits<size_t>::max()) {
         throw LocalizedError(TextId::ErrorCouldNotReadThePng);
     }
-    std::vector<std::uint8_t> result(static_cast<size_t>(stats.cbSize.QuadPart));
-    LARGE_INTEGER zero{};
-    Check(stream->Seek(zero, STREAM_SEEK_SET, nullptr));
-    ULONG read{};
-    Check(stream->Read(result.data(), static_cast<ULONG>(result.size()), &read));
-    if (read != result.size()) throw LocalizedError(TextId::ErrorCouldNotReadThePng);
+    auto compressed = std::make_unique_for_overwrite<std::uint8_t[]>(bound);
+    const size_t compressedSize = libdeflate_zlib_compress(
+        compressor.get(), filtered.get(), rawBytes, compressed.get(), bound);
+    if (compressedSize == 0 ||
+        compressedSize > static_cast<size_t>(std::numeric_limits<std::int32_t>::max())) {
+        throw LocalizedError(TextId::ErrorCouldNotReadThePng);
+    }
+
+    std::array<std::uint8_t, 13> ihdr{};
+    WriteBe32(ihdr.data(), static_cast<std::uint32_t>(image.width));
+    WriteBe32(ihdr.data() + 4, static_cast<std::uint32_t>(image.height));
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type: RGB
+    ihdr[10] = 0; // compression: deflate
+    ihdr[11] = 0; // filter: adaptive
+    ihdr[12] = 0; // interlace: none
+
+    std::vector<std::uint8_t> result;
+    result.reserve(kPngSignature.size() + (12 + ihdr.size()) + (12 + compressedSize) + 12);
+    result.insert(result.end(), kPngSignature.begin(), kPngSignature.end());
+    AppendPngChunk(result, "IHDR", ihdr.data(), ihdr.size());
+    AppendPngChunk(result, "IDAT", compressed.get(), compressedSize);
+    AppendPngChunk(result, "IEND", nullptr, 0);
     return result;
 }
 

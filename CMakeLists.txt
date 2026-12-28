@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(Sparkshot VERSION 0.1.9 LANGUAGES CXX RC)
+project(Sparkshot VERSION 0.1.9 LANGUAGES C CXX RC)
+set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -11,8 +12,19 @@ set(SPARKSHOT_LINK_OPTS
     /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT /GUARD:CF
     $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
 set(SPARKSHOT_LIBS
-    d3d11 dxgi d2d1 dwrite dwmapi dcomp windowscodecs
+    d3d11 dxgi d2d1 dwrite dwmapi dcomp
     ole32 shell32 comctl32 advapi32 wtsapi32)
+
+# Статический libdeflate (MIT) для быстрого zlib/CRC32 при кодировании PNG без windowscodecs.dll.
+add_library(libdeflate STATIC
+    third_party/libdeflate/lib/utils.c
+    third_party/libdeflate/lib/adler32.c
+    third_party/libdeflate/lib/crc32.c
+    third_party/libdeflate/lib/deflate_compress.c
+    third_party/libdeflate/lib/zlib_compress.c
+    third_party/libdeflate/lib/x86/cpu_features.c)
+target_include_directories(libdeflate PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdeflate)
+target_compile_options(libdeflate PRIVATE /W0 /utf-8 /guard:cf $<$<CONFIG:Release>:/GL /Gw /Gy>)
 
 # Общая объектная библиотека: исходники компилируются один раз для EXE и тестового хоста.
 add_library(SparkshotCore OBJECT
@@ -28,6 +40,7 @@ add_library(SparkshotCore OBJECT
     src/cursor.cpp src/cursor.hpp
     src/renderer.cpp src/renderer.hpp)
 target_include_directories(SparkshotCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/assets)
+target_include_directories(SparkshotCore PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdeflate)
 target_compile_definitions(SparkshotCore PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(SparkshotCore PRIVATE ${SPARKSHOT_COMPILE_OPTS})
 
@@ -35,7 +48,7 @@ add_executable(Sparkshot WIN32 src/main.cpp src/Sparkshot.rc $<TARGET_OBJECTS:Sp
 target_include_directories(Sparkshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/assets)
 target_compile_definitions(Sparkshot PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(Sparkshot PRIVATE ${SPARKSHOT_COMPILE_OPTS})
-target_link_libraries(Sparkshot PRIVATE ${SPARKSHOT_LIBS})
+target_link_libraries(Sparkshot PRIVATE ${SPARKSHOT_LIBS} libdeflate)
 target_link_options(Sparkshot PRIVATE
     ${SPARKSHOT_LINK_OPTS}
     /DEPENDENTLOADFLAG:0x800
@@ -47,7 +60,7 @@ add_library(SparkshotTestHost SHARED EXCLUDE_FROM_ALL tests/test-host.cpp src/Sp
 target_include_directories(SparkshotTestHost PRIVATE src assets)
 target_compile_definitions(SparkshotTestHost PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(SparkshotTestHost PRIVATE ${SPARKSHOT_COMPILE_OPTS})
-target_link_libraries(SparkshotTestHost PRIVATE ${SPARKSHOT_LIBS})
+target_link_libraries(SparkshotTestHost PRIVATE ${SPARKSHOT_LIBS} libdeflate)
 target_link_options(SparkshotTestHost PRIVATE ${SPARKSHOT_LINK_OPTS})
 
 add_executable(SparkshotLocalizationTest EXCLUDE_FROM_ALL tests/localization-test.cpp src/localization.cpp src/Sparkshot.rc)
