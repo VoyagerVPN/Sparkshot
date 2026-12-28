@@ -414,7 +414,9 @@ struct App::Impl {
     static UINT64 CurrentDwmFrame() noexcept {
         DWM_TIMING_INFO timing{};
         timing.cbSize = sizeof(timing);
-        if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing))) return timing.cFrame;
+        // На Windows 11 Build 28000+ cFrame инкрементируется на каждый вызов API,
+        // а qpcVBlank стабилен внутри одного VBlank и меняется ровно на тактах композитора.
+        if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing))) return timing.qpcVBlank;
         return 0;
     }
 
@@ -461,12 +463,18 @@ struct App::Impl {
         const DWORD minClearMs = SlowestMonitorClearMs();
         const ULONGLONG originTick = immediateDismiss ? now : lastUiDismissTick;
         const UINT64 originFrame = immediateDismiss ? CurrentDwmFrame() : lastUiDismissDwmFrame;
+        UINT64 lastSeenFrame = originFrame;
+        int vblankTransitions = 0;
         const ULONGLONG deadline = GetTickCount64() + 70;
         for (int flush = 0; flush < 12; ++flush) {
             const HRESULT hr = DwmFlush();
             const ULONGLONG curTick = GetTickCount64();
             const UINT64 curFrame = CurrentDwmFrame();
-            const bool framesOk = originFrame == 0 || curFrame == 0 || (curFrame >= originFrame + 2);
+            if (curFrame != 0 && curFrame != lastSeenFrame) {
+                ++vblankTransitions;
+                lastSeenFrame = curFrame;
+            }
+            const bool framesOk = originFrame == 0 || curFrame == 0 || vblankTransitions >= 2;
             const bool timeOk = (curTick - originTick) >= minClearMs;
             if (framesOk && timeOk) break;
             if (curTick >= deadline) break;
