@@ -38,6 +38,8 @@ public:
         // Захватывает область поверхности для рисования Direct2D; возвращает S_FALSE при пустой грязной области.
         HRESULT BeginDraw(ID2D1DeviceContext* canvas, const RECT* dirty, DrawLock& out);
         HRESULT EndDraw(ID2D1DeviceContext* canvas, DrawLock& lock) noexcept;
+        // Копирует область width_ x height_ исходной текстуры напрямую в поверхность без DXGI swap chain.
+        HRESULT CopyTexture(ID3D11DeviceContext* immediate, ID3D11Texture2D* source) noexcept;
         std::vector<std::uint32_t> ReadPixels(ID3D11Device* device, ID3D11DeviceContext* immediate) const;
     private:
         friend class Renderer;

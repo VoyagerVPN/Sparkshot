@@ -10,6 +10,14 @@ namespace {
 void Check(HRESULT result) {
     if (FAILED(result)) throw LocalizedError(TextId::ErrorCouldNotInitializeSparkshotGraphics);
 }
+bool IsCompatibleBgraFormat(DXGI_FORMAT format) noexcept {
+    return format == DXGI_FORMAT_B8G8R8A8_UNORM
+        || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        || format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+}
+bool SameDevice(ID3D11Device* a, ID3D11Device* b) noexcept {
+    return a && b && a == b;
+}
 }
 
 Renderer::Surface::Surface(Surface&& other) noexcept
@@ -112,6 +120,76 @@ HRESULT Renderer::Surface::EndDraw(ID2D1DeviceContext* canvas, DrawLock& lock) n
     fullPresented_ = true;
     if (ready_) SetEvent(ready_);
     return S_OK;
+}
+
+HRESULT Renderer::Surface::CopyTexture(ID3D11DeviceContext* immediate, ID3D11Texture2D* source) noexcept {
+    if (!immediate || !source) return E_INVALIDARG;
+    if (width_ == 0 || height_ == 0) return E_UNEXPECTED;
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    source->GetDesc(&srcDesc);
+    if (srcDesc.Width < width_ || srcDesc.Height < height_ || srcDesc.SampleDesc.Count != 1
+        || !IsCompatibleBgraFormat(srcDesc.Format)) {
+        return E_INVALIDARG;
+    }
+    // CopySubresourceRegion возвращает void и молча игнорирует вызов между разными устройствами.
+    ComPtr<ID3D11Device> immediateDevice;
+    ComPtr<ID3D11Device> sourceDevice;
+    immediate->GetDevice(&immediateDevice);
+    source->GetDevice(&sourceDevice);
+    if (!SameDevice(immediateDevice.Get(), sourceDevice.Get())) return E_INVALIDARG;
+    const D3D11_BOX box{0, 0, 0, width_, height_, 1};
+    if (dcompSurface_) {
+        ComPtr<ID3D11Texture2D> dstTex;
+        POINT offset{};
+        HRESULT hr = dcompSurface_->BeginDraw(nullptr, IID_PPV_ARGS(&dstTex), &offset);
+        if (FAILED(hr)) return hr;
+        if (!dstTex || offset.x < 0 || offset.y < 0) {
+            dstTex.Reset();
+            dcompSurface_->EndDraw();
+            return E_UNEXPECTED;
+        }
+        ComPtr<ID3D11Device> dstDevice;
+        dstTex->GetDevice(&dstDevice);
+        if (!SameDevice(immediateDevice.Get(), dstDevice.Get())) {
+            dstTex.Reset();
+            dcompSurface_->EndDraw();
+            return E_INVALIDARG;
+        }
+        D3D11_TEXTURE2D_DESC dstDesc{};
+        dstTex->GetDesc(&dstDesc);
+        if (static_cast<UINT64>(offset.x) + width_ > dstDesc.Width ||
+            static_cast<UINT64>(offset.y) + height_ > dstDesc.Height) {
+            dstTex.Reset();
+            dcompSurface_->EndDraw();
+            return E_UNEXPECTED;
+        }
+        if (!IsCompatibleBgraFormat(dstDesc.Format)) {
+            dstTex.Reset();
+            dcompSurface_->EndDraw();
+            return E_INVALIDARG;
+        }
+        if (dstTex.Get() != source) {
+            immediate->CopySubresourceRegion(
+                dstTex.Get(), 0, static_cast<UINT>(offset.x), static_cast<UINT>(offset.y), 0, source, 0, &box);
+        }
+        // DComp требует освободить выданную текстуру перед EndDraw.
+        dstTex.Reset();
+        hr = dcompSurface_->EndDraw();
+        if (SUCCEEDED(hr)) fullPresented_ = true;
+        return hr;
+    }
+    if (offscreenTexture_) {
+        ComPtr<ID3D11Device> dstDevice;
+        offscreenTexture_->GetDevice(&dstDevice);
+        if (!SameDevice(immediateDevice.Get(), dstDevice.Get())) return E_INVALIDARG;
+        if (offscreenTexture_.Get() != source) {
+            immediate->CopySubresourceRegion(offscreenTexture_.Get(), 0, 0, 0, 0, source, 0, &box);
+        }
+        fullPresented_ = true;
+        if (ready_) SetEvent(ready_);
+        return S_OK;
+    }
+    return E_UNEXPECTED;
 }
 
 std::vector<std::uint32_t> Renderer::Surface::ReadPixels(ID3D11Device* device, ID3D11DeviceContext* immediate) const {
