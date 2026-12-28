@@ -6,7 +6,7 @@
 
 Portable screenshot and annotation tool for Windows x64.
 
-[Download Sparkshot 0.1.9 for Windows x64](https://github.com/VoyagerVPN/Sparkshot/releases/tag/v0.1.9) · [Build Sparkshot](#build-from-source)
+[Download Sparkshot 0.2.0 for Windows x64](https://github.com/VoyagerVPN/Sparkshot/releases/tag/v0.2.0) · [Build Sparkshot](#build-from-source)
 
 ## Quick start
 

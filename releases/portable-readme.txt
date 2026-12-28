@@ -12,5 +12,6 @@ and choose Settings to change the shortcut, save folder or interface language.
 Updating an existing copy
 
 Choose Exit from the Sparkshot tray menu. Copy the new Sparkshot.exe into your
-existing Sparkshot folder and launch it. Keep the data folder alongside the EXE
-to preserve your shortcut, save folder, language and custom colors.
+existing Sparkshot folder and launch it. Settings are stored in
+%LOCALAPPDATA%\Sparkshot and any existing data\settings.ini migrates
+automatically.

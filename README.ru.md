@@ -6,7 +6,7 @@
 
 Портативная программа для захвата и разметки снимков экрана на Windows x64.
 
-[Скачать Sparkshot 0.1.9 для Windows x64](https://github.com/VoyagerVPN/Sparkshot/releases/tag/v0.1.9) · [Собрать Sparkshot](#сборка-из-исходников)
+[Скачать Sparkshot 0.2.0 для Windows x64](https://github.com/VoyagerVPN/Sparkshot/releases/tag/v0.2.0) · [Собрать Sparkshot](#сборка-из-исходников)
 
 ## Быстрый старт
 
